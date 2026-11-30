@@ -3,43 +3,17 @@
 //! Ported from the reference cleanup pass in `fo-dicom.PureCodecs`
 //! (`Jpeg2000HtStandardCleanupPassDecoder` / `...Encoder`).
 
-use std::sync::OnceLock;
-
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod decode_avx2;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod encode_avx2;
 
 use super::tables::{
-    uvlc_bias, uvlc_table_0, uvlc_table_1, vlc_decode_table, VLC_TABLE_0_SOURCE, VLC_TABLE_1_SOURCE,
+    UVLC_BIAS, UVLC_INITIAL, UVLC_LATER, UVLC_LATER_SHORT, UVLC_NEEDS_MORE_BITS, VLC_INITIAL,
+    VLC_LATER, VLC_TABLE_0_SOURCE, VLC_TABLE_1_SOURCE,
 };
 
 const MEL_EXPONENTS: [u32; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5];
-
-fn vlc0() -> &'static [u16] {
-    static TABLE: OnceLock<Vec<u16>> = OnceLock::new();
-    TABLE.get_or_init(|| vlc_decode_table(VLC_TABLE_0_SOURCE))
-}
-
-fn vlc1() -> &'static [u16] {
-    static TABLE: OnceLock<Vec<u16>> = OnceLock::new();
-    TABLE.get_or_init(|| vlc_decode_table(VLC_TABLE_1_SOURCE))
-}
-
-fn uvlc0() -> &'static [u16] {
-    static TABLE: OnceLock<Vec<u16>> = OnceLock::new();
-    TABLE.get_or_init(uvlc_table_0)
-}
-
-fn uvlc1() -> &'static [u16] {
-    static TABLE: OnceLock<Vec<u16>> = OnceLock::new();
-    TABLE.get_or_init(uvlc_table_1)
-}
-
-fn uvlc_bias_table() -> &'static [u8] {
-    static TABLE: OnceLock<Vec<u8>> = OnceLock::new();
-    TABLE.get_or_init(uvlc_bias)
-}
 
 #[derive(Default)]
 pub(crate) struct CleanupDecoder {
@@ -50,15 +24,21 @@ pub(crate) struct CleanupDecoder {
     coefficients: Vec<i32>,
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(super) enum BlockOutput<'a> {
+    Raw(&'a mut [i32]),
+    Shifted(&'a mut [i32], u32),
+    Dequantized(&'a mut [f32], f32),
+}
+
 impl CleanupDecoder {
-    /// Decodes one HT cleanup pass, reusing buffers across code blocks.
-    pub(crate) fn decode(
+    fn prepare(
         &mut self,
         data: &[u8],
         width: usize,
         height: usize,
         missing_msb: u32,
-    ) -> Result<&[i32], String> {
+    ) -> Result<(usize, usize, i32), String> {
         if width == 0 || height == 0 {
             return Err("HTJ2K cleanup pass dimensions are invalid".into());
         }
@@ -75,29 +55,95 @@ impl CleanupDecoder {
             return Err("HTJ2K cleanup pass requires a positive CUP bit-plane".into());
         }
 
-        let sstr = ((width + 2) + 7) & !7;
+        // Include the VLC row terminator and zero lanes for the last AVX2 group.
+        let sstr = width.next_multiple_of(16) + 8;
         self.vlc_scratch.clear();
         self.vlc_scratch.resize(sstr * (height.div_ceil(2) + 1), 0);
         decode_mel_vlc(data, width, height, lcup, scup, sstr, &mut self.vlc_scratch)?;
-        self.coefficients.resize(width * height, 0);
         self.magnitude_scratch.clear();
         self.magnitude_scratch.resize(width + 4, 0);
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if width.is_multiple_of(16)
-            && height.is_multiple_of(2)
-            && missing_msb + 2 <= 25
-            && crate::wavelet::avx2_available()
+        Ok((lcup - scup, sstr, bit_plane))
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn vector_groups(width: usize, height: usize, missing_msb: u32) -> bool {
+        width >= 16 && height >= 2 && missing_msb <= 23 && crate::wavelet::avx2_available()
+    }
+
+    /// Reconstructs eligible AVX2 code blocks directly in the wavelet plane.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    pub(super) fn decode_into(
+        &mut self,
+        data: &[u8],
+        width: usize,
+        height: usize,
+        missing_msb: u32,
+        output: BlockOutput<'_>,
+        stride: usize,
+    ) -> Result<bool, String> {
+        if !Self::vector_groups(width, height, missing_msb) {
+            return Ok(false);
+        }
+        let (length, sstr, bit_plane) = self.prepare(data, width, height, missing_msb)?;
+        let available = match &output {
+            BlockOutput::Raw(rows) | BlockOutput::Shifted(rows, _) => rows.len(),
+            BlockOutput::Dequantized(rows, _) => rows.len(),
+        };
+        if width > stride
+            || (height - 1)
+                .checked_mul(stride)
+                .and_then(|n| n.checked_add(width))
+                .is_none_or(|end| end > available)
         {
-            // SAFETY: Full groups of eight quads and AVX2 are available. At most
-            // 25 bits per sample can straddle four bytes at any bit alignment.
+            return Err("HTJ2K code block exceeds its destination plane".into());
+        }
+        // SAFETY: AVX2 is available, prepare padded the VLC rows, and the
+        // destination check covers every sample. A field needs at most 25 bits.
+        unsafe {
+            decode_avx2::decode_rows(
+                decode_avx2::MagSgnBlock {
+                    data: &data[..length],
+                    width,
+                    height,
+                    stride: sstr,
+                    states: &self.vlc_scratch,
+                    bit_plane,
+                },
+                output,
+                stride,
+                &mut self.magnitude_scratch,
+                &mut self.magnitude_words,
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Decodes one HT cleanup pass, reusing buffers across code blocks.
+    pub(crate) fn decode(
+        &mut self,
+        data: &[u8],
+        width: usize,
+        height: usize,
+        missing_msb: u32,
+    ) -> Result<&[i32], String> {
+        let (length, sstr, bit_plane) = self.prepare(data, width, height, missing_msb)?;
+        self.coefficients.resize(width * height, 0);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if Self::vector_groups(width, height, missing_msb) {
+            // SAFETY: AVX2 is available, prepare padded the VLC rows, and the
+            // coefficient buffer covers the whole block. A field needs at most 25 bits.
             unsafe {
                 decode_avx2::decode_rows(
-                    &data[..lcup - scup],
+                    decode_avx2::MagSgnBlock {
+                        data: &data[..length],
+                        width,
+                        height,
+                        stride: sstr,
+                        states: &self.vlc_scratch,
+                        bit_plane,
+                    },
+                    BlockOutput::Raw(&mut self.coefficients),
                     width,
-                    sstr,
-                    &self.vlc_scratch,
-                    bit_plane,
-                    &mut self.coefficients,
                     &mut self.magnitude_scratch,
                     &mut self.magnitude_words,
                 )?;
@@ -105,7 +151,7 @@ impl CleanupDecoder {
             return Ok(&self.coefficients);
         }
         decode_mag_sgn(
-            &data[..lcup - scup],
+            &data[..length],
             width,
             height,
             sstr,
@@ -128,17 +174,68 @@ fn decode_mel_vlc(
     sstr: usize,
     scratch: &mut [u16],
 ) -> Result<(), String> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("bmi2") {
+        // SAFETY: Runtime dispatch verified BMI2 for the bit-reader shifts.
+        return unsafe { decode_mel_vlc_bmi2(data, width, height, lcup, scup, sstr, scratch) };
+    }
+    decode_mel_vlc_core(data, width, height, lcup, scup, sstr, scratch)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "bmi2")]
+unsafe fn decode_mel_vlc_bmi2(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    lcup: usize,
+    scup: usize,
+    sstr: usize,
+    scratch: &mut [u16],
+) -> Result<(), String> {
+    decode_mel_vlc_core(data, width, height, lcup, scup, sstr, scratch)
+}
+
+// Inline into each caller so LLVM can use its available shift instructions.
+#[inline(always)]
+fn decode_mel_vlc_core(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    lcup: usize,
+    scup: usize,
+    sstr: usize,
+    scratch: &mut [u16],
+) -> Result<(), String> {
+    // Each row has four entries per quad pair and two for the terminator.
+    // Validate the complete layout once before indexing the current and north rows.
+    assert!(
+        sstr >= 2
+            && width.div_ceil(4) <= (sstr - 2) / 4
+            && (1..=scratch.len() / sstr).contains(&height.div_ceil(2))
+    );
+    let states = scratch.as_mut_ptr();
     let mut mel = MelSegmentReader::new(data, lcup, scup);
     let mut vlc = ReverseSegmentReader::new(data, lcup, scup);
     let mut run = mel.get_run();
     let mut context = 0u32;
     let mut sp = 0usize;
-    let initial_vlc = vlc0();
-    let initial_uvlc = uvlc0();
-    let initial_bias = uvlc_bias_table();
+    let initial_vlc = &VLC_INITIAL;
+    let initial_uvlc = &UVLC_INITIAL;
+    let initial_bias = &UVLC_BIAS;
 
     let mut x = 0usize;
     while x < width {
+        // A MEL run counts half-events. Four remaining units cover two
+        // insignificant quads without reading any reverse VLC bits.
+        if context == 0 && run >= 4 && x + 2 < width {
+            run -= 4;
+            // SAFETY: Four entries remain for the current quad pair.
+            unsafe { states.add(sp).cast::<[u16; 4]>().write([0, 1, 0, 1]) };
+            sp += 4;
+            x += 4;
+            continue;
+        }
         let mut vlc_value = vlc.fetch();
         let mut t0 = initial_vlc[context as usize + (vlc_value & 0x7F) as usize];
         if context == 0 {
@@ -148,7 +245,8 @@ fn decode_mel_vlc(
                 run = mel.get_run();
             }
         }
-        scratch[sp] = t0;
+        // SAFETY: This slot belongs to the current quad pair.
+        unsafe { states.add(sp).write(t0) };
         x += 2;
         context = (u32::from(t0 & 0x10) << 3) | (u32::from(t0 & 0xE0) << 2);
         vlc_value = vlc.advance(u32::from(t0 & 0x7));
@@ -162,7 +260,8 @@ fn decode_mel_vlc(
             }
         }
         t1 = if x < width { t1 } else { 0 };
-        scratch[sp + 2] = t1;
+        // SAFETY: This slot belongs to the current quad pair.
+        unsafe { states.add(sp + 2).write(t1) };
         x += 2;
         context = (u32::from(t1 & 0x10) << 3) | (u32::from(t1 & 0xE0) << 2);
         vlc_value = vlc.advance(u32::from(t1 & 0x7));
@@ -196,23 +295,42 @@ fn decode_mel_vlc(
             u_q1 += (vlc_value & 0xF) << 2;
             vlc.advance(4);
         }
-        scratch[sp + 1] = (u_q0 + 1) as u16;
-        scratch[sp + 3] = (u_q1 + 1) as u16;
+        // SAFETY: Both residual slots belong to the current quad pair.
+        unsafe {
+            states.add(sp + 1).write((u_q0 + 1) as u16);
+            states.add(sp + 3).write((u_q1 + 1) as u16);
+        }
         sp += 4;
     }
-    scratch[sp] = 0;
-    scratch[sp + 1] = 0;
+    // SAFETY: The validated row includes the terminator.
+    unsafe { states.add(sp).cast::<[u16; 2]>().write([0; 2]) };
 
-    let later_vlc = vlc1();
-    let later_uvlc = uvlc1();
+    let later_vlc = &VLC_LATER;
+    let later_uvlc = &UVLC_LATER;
     let mut y = 2usize;
     while y < height {
         context = 0;
         sp = (y >> 1) * sstr;
         let mut x = 0usize;
         while x < width {
-            context |= u32::from(scratch[sp - sstr] & 0xA0) << 2;
-            context |= u32::from(scratch[sp + 2 - sstr] & 0x20) << 4;
+            // SAFETY: The preceding row includes the current pair and the
+            // next quad, which can be the row terminator.
+            let [n0, n1, n2] = unsafe {
+                let north = states.add(sp - sstr);
+                [north.read(), north.add(2).read(), north.add(4).read()]
+            };
+            if context == 0 && run >= 4 && x + 2 < width {
+                // Both quad contexts stay zero when their north neighbors
+                // have no contributing southern samples. Scratch starts zeroed.
+                if ((n0 | n1) & 0xA0) | (n2 & 0x20) == 0 {
+                    run -= 4;
+                    sp += 4;
+                    x += 4;
+                    continue;
+                }
+            }
+            context |= u32::from(n0 & 0xA0) << 2;
+            context |= u32::from(n1 & 0x20) << 4;
 
             let mut vlc_value = vlc.fetch();
             let mut t0 = later_vlc[context as usize + (vlc_value & 0x7F) as usize];
@@ -223,12 +341,13 @@ fn decode_mel_vlc(
                     run = mel.get_run();
                 }
             }
-            scratch[sp] = t0;
+            // SAFETY: This slot belongs to the current quad pair.
+            unsafe { states.add(sp).write(t0) };
             x += 2;
             context = (u32::from(t0 & 0x40) << 2) | (u32::from(t0 & 0x80) << 1);
-            context |= u32::from(scratch[sp - sstr] & 0x80);
-            context |= u32::from(scratch[sp + 2 - sstr] & 0xA0) << 2;
-            context |= u32::from(scratch[sp + 4 - sstr] & 0x20) << 4;
+            context |= u32::from(n0 & 0x80);
+            context |= u32::from(n1 & 0xA0) << 2;
+            context |= u32::from(n2 & 0x20) << 4;
             vlc_value = vlc.advance(u32::from(t0 & 0x7));
 
             let mut t1 = later_vlc[context as usize + (vlc_value & 0x7F) as usize];
@@ -240,13 +359,25 @@ fn decode_mel_vlc(
                 }
             }
             t1 = if x < width { t1 } else { 0 };
-            scratch[sp + 2] = t1;
+            // SAFETY: This slot belongs to the current quad pair.
+            unsafe { states.add(sp + 2).write(t1) };
             x += 2;
             context = (u32::from(t1 & 0x40) << 2) | (u32::from(t1 & 0x80) << 1);
-            context |= u32::from(scratch[sp + 2 - sstr] & 0x80);
+            context |= u32::from(n1 & 0x80);
             vlc_value = vlc.advance(u32::from(t1 & 0x7));
 
             let uvlc_mode = (u32::from(t0 & 0x8) << 3) | (u32::from(t1 & 0x8) << 4);
+            let pair = UVLC_LATER_SHORT[((uvlc_mode << 2) | (vlc_value & 0xFF)) as usize];
+            if pair != UVLC_NEEDS_MORE_BITS {
+                vlc.advance(u32::from(pair & 15));
+                // SAFETY: Both residual slots belong to the current quad pair.
+                unsafe {
+                    states.add(sp + 1).write((pair >> 4) & 63);
+                    states.add(sp + 3).write(pair >> 10);
+                }
+                sp += 4;
+                continue;
+            }
             let mut uvlc_entry =
                 u32::from(later_uvlc[uvlc_mode as usize + (vlc_value & 0x3F) as usize]);
             vlc_value = vlc.advance(uvlc_entry & 0x7);
@@ -267,12 +398,15 @@ fn decode_mel_vlc(
                 u_q1 += (vlc_value & 0xF) << 2;
                 vlc.advance(4);
             }
-            scratch[sp + 1] = u_q0 as u16;
-            scratch[sp + 3] = u_q1 as u16;
+            // SAFETY: Both residual slots belong to the current quad pair.
+            unsafe {
+                states.add(sp + 1).write(u_q0 as u16);
+                states.add(sp + 3).write(u_q1 as u16);
+            }
             sp += 4;
         }
-        scratch[sp] = 0;
-        scratch[sp + 1] = 0;
+        // SAFETY: The validated row includes the terminator.
+        unsafe { states.add(sp).cast::<[u16; 2]>().write([0; 2]) };
         y += 2;
     }
     Ok(())
@@ -619,6 +753,26 @@ fn read_le32(data: &[u8], offset: usize) -> u32 {
     ])
 }
 
+// Each entry packs the run, the next state's table offset and the bits consumed.
+static MEL_TRANSITIONS: [u16; 13 * 64] = {
+    let mut table = [0; 13 * 64];
+    let mut index = 0usize;
+    while index < table.len() {
+        let state = index >> 6;
+        let exponent = MEL_EXPONENTS[state];
+        let (run, next, consumed) = if index & 32 != 0 {
+            let next = if state < 12 { state + 1 } else { 12 };
+            (((1u16 << exponent) - 1) * 2, next, 1)
+        } else {
+            let residual = ((index >> (5 - exponent)) as u16) & ((1 << exponent) - 1);
+            (2 * residual + 1, state.saturating_sub(1), exponent + 1)
+        };
+        table[index] = run | ((next as u16) << 6) | ((consumed as u16) << 10);
+        index += 1;
+    }
+    table
+};
+
 struct MelSegmentReader<'a> {
     data: &'a [u8],
     offset: usize,
@@ -626,9 +780,7 @@ struct MelSegmentReader<'a> {
     bits: i32,
     size: i32,
     unstuff: bool,
-    k: usize,
-    num_runs: u32,
-    runs: u64,
+    state_offset: usize,
 }
 
 impl<'a> MelSegmentReader<'a> {
@@ -640,9 +792,7 @@ impl<'a> MelSegmentReader<'a> {
             bits: 0,
             size: scup as i32 - 1,
             unstuff: false,
-            k: 0,
-            num_runs: 0,
-            runs: 0,
+            state_offset: 0,
         };
         let count = reader.size.clamp(0, 4) + if reader.size == 0 { 1 } else { 0 };
         for _ in 0..count {
@@ -667,41 +817,17 @@ impl<'a> MelSegmentReader<'a> {
         reader
     }
 
+    #[inline]
     fn get_run(&mut self) -> i32 {
-        if self.num_runs == 0 {
-            self.decode();
-        }
-        let run = (self.runs & 0x7F) as i32;
-        self.runs >>= 7;
-        self.num_runs -= 1;
-        run
-    }
-
-    fn decode(&mut self) {
         if self.bits < 6 {
             self.read();
         }
-        while self.bits >= 6 && self.num_runs < 8 {
-            let exponent = MEL_EXPONENTS[self.k];
-            let mut run;
-            if self.tmp & (1u64 << 63) != 0 {
-                run = (1 << exponent) - 1;
-                self.k = (self.k + 1).min(12);
-                self.tmp <<= 1;
-                self.bits -= 1;
-                run <<= 1;
-            } else {
-                run = ((self.tmp >> (63 - exponent)) & ((1u64 << exponent) - 1)) as i32;
-                self.k = self.k.saturating_sub(1);
-                self.tmp <<= exponent + 1;
-                self.bits -= exponent as i32 + 1;
-                run = (run << 1) + 1;
-            }
-            let shift = self.num_runs * 7;
-            self.runs &= !(0x3Fu64 << shift);
-            self.runs |= (run as u64) << shift;
-            self.num_runs += 1;
-        }
+        let transition = MEL_TRANSITIONS[self.state_offset | (self.tmp >> 58) as usize];
+        let consumed = u32::from(transition >> 10);
+        self.state_offset = usize::from(transition & 0x03C0);
+        self.tmp <<= consumed;
+        self.bits -= consumed as i32;
+        i32::from(transition & 63)
     }
 
     fn read(&mut self) {
@@ -927,57 +1053,40 @@ impl<'a> ForwardSegmentReader<'a> {
 // Encoder
 // ---------------------------------------------------------------------------
 
-fn vlc_encode0() -> &'static [u16] {
-    static TABLE: OnceLock<Vec<u16>> = OnceLock::new();
-    TABLE.get_or_init(|| build_vlc_encode_table(VLC_TABLE_0_SOURCE))
-}
+static ENC_VLC_INITIAL: [u16; 2048] = build_vlc_encode_table(VLC_TABLE_0_SOURCE);
+static ENC_VLC_LATER: [u16; 2048] = build_vlc_encode_table(VLC_TABLE_1_SOURCE);
 
-fn vlc_encode1() -> &'static [u16] {
-    static TABLE: OnceLock<Vec<u16>> = OnceLock::new();
-    TABLE.get_or_init(|| build_vlc_encode_table(VLC_TABLE_1_SOURCE))
-}
-
-fn build_vlc_encode_table(source: &[u16]) -> Vec<u16> {
-    let mut table = vec![0u16; 2048];
-    for (i, slot) in table.iter_mut().enumerate() {
-        let context = (i >> 8) as u16;
-        let rho = ((i >> 4) & 0xF) as u16;
-        let emb = (i & 0xF) as u16;
-        if (emb & rho) != emb || (rho == 0 && context == 0) {
-            continue;
-        }
-        let mut best = usize::MAX;
-        if emb != 0 {
-            let mut best_bits = -1i32;
-            let mut offset = 0;
-            while offset + 6 < source.len() {
-                if source[offset] == context && source[offset + 1] == rho && source[offset + 2] == 1
+const fn build_vlc_encode_table(source: &[u16]) -> [u16; 2048] {
+    let mut table = [0; 2048];
+    let mut rank = [0; 2048];
+    let mut offset = 0;
+    while offset + 6 < source.len() {
+        let context = source[offset] as usize;
+        let rho = source[offset + 1] as usize;
+        let uses_u = source[offset + 2] != 0;
+        let mask = source[offset + 3] as usize;
+        let required = source[offset + 4] as usize;
+        let base = (context << 8) | (rho << 4);
+        let packed = (source[offset + 5] << 8) | (source[offset + 6] << 4) | mask as u16;
+        if uses_u {
+            // Prefer more embedded bits. The last tuple wins ties in source order.
+            let mut embedding = 1;
+            let bits = mask.count_ones();
+            while embedding < 16 {
+                let index = base | embedding;
+                if embedding & rho == embedding
+                    && embedding & mask == required
+                    && bits >= rank[index]
                 {
-                    let embedding = source[offset + 3];
-                    if (emb & embedding) == source[offset + 4] {
-                        let bits = embedding.count_ones() as i32;
-                        if bits >= best_bits {
-                            best = offset;
-                            best_bits = bits;
-                        }
-                    }
+                    table[index] = packed;
+                    rank[index] = bits;
                 }
-                offset += 7;
+                embedding += 1;
             }
-        } else {
-            let mut offset = 0;
-            while offset + 6 < source.len() {
-                if source[offset] == context && source[offset + 1] == rho && source[offset + 2] == 0
-                {
-                    best = offset;
-                    break;
-                }
-                offset += 7;
-            }
+        } else if base != 0 && table[base] == 0 {
+            table[base] = packed;
         }
-        if best != usize::MAX {
-            *slot = (source[best + 5] << 8) | (source[best + 6] << 4) | source[best + 3];
-        }
+        offset += 7;
     }
     table
 }
@@ -1089,6 +1198,43 @@ pub(crate) fn encode_cleanup(
     encode_quad_rows(coefficients, width, height, bit_plane)
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_reversible_plane(
+    coefficients: &[i32],
+    width: usize,
+    height: usize,
+    stride: usize,
+    align: u32,
+    missing: u32,
+) -> Result<Option<Vec<u8>>, String> {
+    let bit_plane = 30i32 - missing as i32;
+    if bit_plane <= 0 {
+        return Err("HTJ2K cleanup pass requires a positive CUP bit-plane".into());
+    }
+    let mut mel = MelWriter::new();
+    let mut vlc = ReverseVlcWriter::new();
+    let mut ms = MagSgnWriter::new();
+    // SAFETY: The caller checked AVX2 and the rows come from a validated subband.
+    if unsafe {
+        encode_avx2::encode_block_rows::<true>(
+            coefficients,
+            width,
+            height,
+            stride,
+            align,
+            bit_plane,
+            &mut mel,
+            &mut vlc,
+            &mut ms,
+        )
+    } {
+        Ok(Some(finish_cleanup(mel, vlc, ms)))
+    } else {
+        Ok(None)
+    }
+}
+
 fn encode_quad_rows(
     coefficients: &[i32],
     width: usize,
@@ -1151,7 +1297,7 @@ fn encode_initial_quad_row(
 ) -> Result<(), String> {
     let mut context = 0u16;
     let mut x = 0usize;
-    let table = vlc_encode0();
+    let table = &ENC_VLC_INITIAL;
     let top = &coefficients[..width];
     let bottom = if height > 1 {
         &coefficients[width..2 * width]
@@ -1215,7 +1361,7 @@ fn encode_non_initial_quad_rows(
     vlc: &mut ReverseVlcWriter,
     ms: &mut MagSgnWriter,
 ) -> Result<(), String> {
-    let table = vlc_encode1();
+    let table = &ENC_VLC_LATER;
     let mut y = 2usize;
     while y < height {
         let top = &coefficients[y * width..(y + 1) * width];
@@ -1510,7 +1656,7 @@ fn uvlc_code(uq0: i32, uq1: i32) -> Result<(u32, u32), String> {
     ))
 }
 
-fn lookup_vlc(table: &[u16], context: u16, rho: u16, eps: u16) -> Result<VlcTuple, String> {
+fn lookup_vlc(table: &[u16; 2048], context: u16, rho: u16, eps: u16) -> Result<VlcTuple, String> {
     let index = ((context as usize) << 8) | ((rho as usize) << 4) | eps as usize;
     let packed = table.get(index).copied().unwrap_or(0);
     if packed == 0 && !(context == 0 && rho == 0) {
@@ -1578,6 +1724,18 @@ impl MelWriter {
         self.run = 0;
         self.k = self.k.saturating_sub(1);
         self.threshold = 1 << MEL_EXPONENTS[self.k];
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn encode_zeros(&mut self, mut count: u32) {
+        while count >= self.threshold - self.run {
+            count -= self.threshold - self.run;
+            self.emit_bit(1);
+            self.run = 0;
+            self.k = (self.k + 1).min(12);
+            self.threshold = 1 << MEL_EXPONENTS[self.k];
+        }
+        self.run += count;
     }
 
     fn terminate_with(&mut self, vlc: &mut ReverseVlcWriter) {
@@ -1729,6 +1887,46 @@ impl MagSgnWriter {
         }
     }
 
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn encode_pair(&mut self, bits: u64, length: u32) {
+        // encode() and encode_pair() both leave fewer than 32 bits pending.
+        let pending = self.used_bits;
+        let used = pending + length;
+        let low = self.tmp | (bits << pending);
+        if used < 32 {
+            self.tmp = low;
+            self.used_bits = used;
+            return;
+        }
+        let span = if used >= 64 {
+            low
+        } else {
+            u64::from(low as u32)
+        };
+        let has_ff =
+            (!span).wrapping_sub(0x0101_0101_0101_0101) & span & 0x8080_8080_8080_8080 != 0;
+        if self.max_bits == 8 && !has_ff {
+            if used >= 64 {
+                self.bytes.extend_from_slice(&low.to_le_bytes());
+                self.tmp = if pending == 0 {
+                    0
+                } else {
+                    bits >> (64 - pending)
+                };
+                self.used_bits = used - 64;
+            } else {
+                self.bytes.extend_from_slice(&(low as u32).to_le_bytes());
+                self.tmp = low >> 32;
+                self.used_bits = used - 32;
+            }
+        } else {
+            self.encode(bits as u32, length.min(32));
+            if length > 32 {
+                self.encode((bits >> 32) as u32, length - 32);
+            }
+        }
+    }
+
     fn flush_bytes(&mut self) {
         while self.used_bits >= self.max_bits {
             let byte = (self.tmp as u8) & (0xFF >> (8 - self.max_bits));
@@ -1761,6 +1959,136 @@ impl MagSgnWriter {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mel_transition_matches_scalar_runs_at_every_state_and_prefix() {
+        for (state, exponent) in MEL_EXPONENTS.into_iter().enumerate() {
+            for prefix in 0..64u64 {
+                let mut reader = MelSegmentReader::new(&[0, 0], 2, 2);
+                reader.state_offset = state * 64;
+                reader.bits = 32;
+                reader.tmp = (prefix << 58) | (1 << 57);
+                let original = reader.tmp;
+                let (run, next, consumed) = if original >> 63 != 0 {
+                    (2 * ((1 << exponent) - 1), (state + 1).min(12), 1)
+                } else {
+                    let residual = ((original >> (63 - exponent)) as i32) & ((1 << exponent) - 1);
+                    (2 * residual + 1, state.saturating_sub(1), exponent + 1)
+                };
+                assert_eq!(reader.get_run(), run);
+                assert_eq!(reader.state_offset, next * 64);
+                assert_eq!(reader.bits, 32 - consumed as i32);
+                assert_eq!(reader.tmp, original << consumed);
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn reversible_plane_cleanup_matches_scalar_packing() {
+        if !crate::wavelet::avx2_available() {
+            return;
+        }
+        let stride = 41;
+        for (width, height) in [(16, 2), (17, 3), (32, 4), (33, 5)] {
+            let mut plane = vec![0x1234; (height - 1) * stride + width];
+            for (y, row) in plane.chunks_mut(stride).enumerate() {
+                for (x, sample) in row[..width].iter_mut().enumerate() {
+                    *sample = ((x * 53 + y * 71) % 287) as i32 - 143;
+                }
+            }
+            for align in [1, 8, 15, 23, 29] {
+                let packed: Vec<_> = plane
+                    .chunks(stride)
+                    .flat_map(|row| row[..width].iter())
+                    .map(|&value| {
+                        (value.unsigned_abs() << align | (value as u32 & 0x8000_0000)) as i32
+                    })
+                    .collect();
+                let expected = encode_quad_rows(&packed, width, height, align as i32).unwrap();
+                assert_eq!(
+                    encode_reversible_plane(&plane, width, height, stride, align, 30 - align)
+                        .unwrap(),
+                    Some(expected),
+                );
+            }
+            for row in plane.chunks_mut(stride) {
+                row[..width].fill(0);
+            }
+            assert_eq!(
+                encode_reversible_plane(&plane, width, height, stride, 15, 15).unwrap(),
+                None,
+            );
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn magnitude_pair_writes_match_single_bits_across_carry_and_stuffing() {
+        for prefix in [0, 0xff00_0000] {
+            for pending in 0..32 {
+                let mut expected = MagSgnWriter::new();
+                let mut actual = MagSgnWriter::new();
+                for writer in [&mut expected, &mut actual] {
+                    writer.encode(prefix, 32);
+                    writer.encode(0x5555_5555 & ((1 << pending) - 1), pending);
+                }
+                for length in [0, 1, 7, 8, 31, 32, 33, 56, 63, 64] {
+                    let mask = if length == 64 {
+                        u64::MAX
+                    } else {
+                        (1 << length) - 1
+                    };
+                    for value in [0, u64::MAX, 0x2391_d3a4_5687_e512, 0xff00_12ff_34ff_0056] {
+                        let bits = value & mask;
+                        actual.encode_pair(bits, length);
+                        for bit in 0..length {
+                            expected.encode(((bits >> bit) & 1) as u32, 1);
+                        }
+                    }
+                }
+                expected.terminate();
+                actual.terminate();
+                assert_eq!(
+                    actual.into_bytes(),
+                    expected.into_bytes(),
+                    "pending={pending} prefix={prefix:x}"
+                );
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn subthreshold_groups_match_scalar_cleanup_with_live_neighbors() {
+        if !crate::wavelet::avx2_available() {
+            return;
+        }
+        let height = 9;
+        for width in 32usize..=49 {
+            for plane in [3, 12, 24] {
+                let below = (1 << plane) - 1;
+                let samples: Vec<_> = (0..width * height)
+                    .map(|i| {
+                        let x = i % width;
+                        let y = i / width;
+                        let sign = if (x + y) & 1 == 0 { i32::MIN } else { 0 };
+                        let magnitude = if (x / 16 + y / 2) % 3 == 1 {
+                            below
+                        } else if x.is_multiple_of(5) {
+                            1 << plane
+                        } else {
+                            (i as i32).wrapping_mul(0x01f3_7ab1) & i32::MAX
+                        };
+                        sign | magnitude
+                    })
+                    .collect();
+                let actual = encode_cleanup(&samples, width, height, (30 - plane) as u32).unwrap();
+                let expected = encode_quad_rows(&samples, width, height, plane).unwrap();
+                assert_eq!(actual, expected, "width={width} plane={plane}");
+            }
+        }
+    }
+
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn magnitude_vectors_match_quad_decoder_through_segment_end() {
@@ -1770,9 +2098,11 @@ mod tests {
         let (width, height, stride) = (48, 8, 56);
         let mut state = 123u32;
         let samples: Vec<_> = (0..width * height)
-            .map(|_| {
+            .map(|i| {
                 state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                if state & 3 == 0 {
+                // Alternate the empty group across stripes to exercise both
+                // a nonzero left carry and a previously nonzero north context.
+                if (i % width) / 16 == (i / (2 * width)) % 3 || state & 3 == 0 {
                     0
                 } else {
                     state as i32
@@ -1789,7 +2119,7 @@ mod tests {
                 let data = &segment[..n.min(end - scup)];
                 let plane = 30 - missing as i32;
                 let mut expected = vec![0; width * height];
-                let mut actual = expected.clone();
+                let mut actual = vec![i32::MIN; expected.len()];
                 let reference = decode_mag_sgn(
                     data,
                     width,
@@ -1804,12 +2134,16 @@ mod tests {
                 // SAFETY: AVX2 was detected, and all rows contain complete groups.
                 let vector = unsafe {
                     decode_avx2::decode_rows(
-                        data,
+                        decode_avx2::MagSgnBlock {
+                            data,
+                            width,
+                            height,
+                            stride,
+                            states: &states,
+                            bit_plane: plane,
+                        },
+                        BlockOutput::Raw(&mut actual),
                         width,
-                        stride,
-                        &states,
-                        plane,
-                        &mut actual,
                         &mut vec![0; width + 4],
                         &mut Vec::new(),
                     )
@@ -1820,6 +2154,110 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn direct_plane_stores_match_raw_samples_and_preserve_row_padding() {
+        if !crate::wavelet::avx2_available() {
+            return;
+        }
+        for (width, height) in [(32, 6), (16, 5), (17, 3), (22, 4), (27, 5), (63, 7)] {
+            check_direct_plane_stores(width, height);
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn check_direct_plane_stores(width: usize, height: usize) {
+        let (stride, origin) = (width + 7, 3);
+        let samples: Vec<_> = (0..width * height)
+            .map(|i| {
+                if (i % width) / 16 == (i / (width * 2)) % 2 {
+                    0
+                } else {
+                    (i as i32 * 0x0F_F000) | if i % 2 == 1 { i32::MIN } else { 0 }
+                }
+            })
+            .collect();
+        let missing = 12;
+        let segment = encode_cleanup(&samples, width, height, missing).unwrap();
+        let mut decoder = CleanupDecoder::default();
+        let (length, state_stride, bit_plane) =
+            decoder.prepare(&segment, width, height, missing).unwrap();
+        let mut raw = vec![0; samples.len()];
+        decode_mag_sgn(
+            &segment[..length],
+            width,
+            height,
+            state_stride,
+            &decoder.vlc_scratch,
+            bit_plane,
+            missing + 2,
+            &mut raw,
+            &mut decoder.magnitude_scratch,
+        )
+        .unwrap();
+        assert!(raw.iter().any(|&v| v < 0) && raw.iter().any(|&v| v > 0));
+        let (shift, delta) = (17, 0.000027f32);
+        let mut integers = vec![i32::MIN + 1; stride * height + origin];
+        let mut floats = vec![-123.125; integers.len()];
+        let mut expected_integers = integers.clone();
+        let mut expected_floats = floats.clone();
+        for (i, bits) in raw.into_iter().enumerate() {
+            let dst = origin + (i / width) * stride + i % width;
+            let integer = (bits & i32::MAX) >> shift;
+            let float = (bits & i32::MAX) as f32 * delta;
+            expected_integers[dst] = if bits < 0 { -integer } else { integer };
+            expected_floats[dst] = if bits < 0 { -float } else { float };
+        }
+        for output in [
+            BlockOutput::Shifted(&mut integers[origin..], shift),
+            BlockOutput::Dequantized(&mut floats[origin..], delta),
+        ] {
+            assert!(decoder
+                .decode_into(&segment, width, height, missing, output, stride)
+                .unwrap());
+        }
+        assert_eq!(integers, expected_integers);
+        assert!(floats
+            .iter()
+            .zip(expected_floats)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        let malformed = [0, 0];
+        let expected_error = decoder
+            .decode(&malformed, width, height, missing)
+            .unwrap_err();
+        let output = BlockOutput::Shifted(&mut integers[origin..], shift);
+        assert_eq!(
+            decoder
+                .decode_into(&malformed, width, height, missing, output, stride)
+                .unwrap_err(),
+            expected_error
+        );
+
+        // The last real quad must still be validated when its right lane is absent.
+        decoder.vlc_scratch[2 * width.div_ceil(2) - 1] = u16::MAX;
+        let mut actual = vec![0; samples.len()];
+        // SAFETY: AVX2 was detected, prepare padded both scratch buffers, and
+        // the output holds all rows.
+        let error = unsafe {
+            decode_avx2::decode_rows(
+                decode_avx2::MagSgnBlock {
+                    data: &segment[..length],
+                    width,
+                    height,
+                    stride: state_stride,
+                    states: &decoder.vlc_scratch,
+                    bit_plane,
+                },
+                BlockOutput::Raw(&mut actual),
+                width,
+                &mut decoder.magnitude_scratch,
+                &mut decoder.magnitude_words,
+            )
+        }
+        .unwrap_err();
+        assert!(error.contains("invalid U value"));
     }
 
     #[test]
@@ -2023,6 +2461,33 @@ mod tests {
                 assert_eq!(packed.tmp, separate.tmp);
                 assert_eq!(packed.used_bits, separate.used_bits);
                 assert_eq!(packed.into_bytes(), separate.into_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn later_uvlc_lookahead_matches_encoded_pairs() {
+        for first in 0..=32 {
+            for second in 0..=32 {
+                let (word, length) = uvlc_code(first, second).unwrap();
+                let mode = usize::from(first != 0) | (usize::from(second != 0) << 1);
+                let trailing_bits = 8u32.saturating_sub(length);
+                for tail in 0..(1 << trailing_bits) {
+                    let lookahead = (word | (tail << length)) as usize & 0xFF;
+                    let pair = UVLC_LATER_SHORT[(mode << 8) | lookahead];
+                    if length <= 8 {
+                        assert_eq!(
+                            (
+                                u32::from(pair & 15),
+                                i32::from((pair >> 4) & 63),
+                                i32::from(pair >> 10)
+                            ),
+                            (length, first, second)
+                        );
+                    } else {
+                        assert_eq!(pair, UVLC_NEEDS_MORE_BITS);
+                    }
+                }
             }
         }
     }

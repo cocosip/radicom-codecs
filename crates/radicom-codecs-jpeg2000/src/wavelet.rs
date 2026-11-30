@@ -38,6 +38,27 @@ pub(crate) fn forward_53(
     y0: i32,
     avx2: bool,
 ) -> Result<(), String> {
+    forward_53_levels::<false>(data, width, height, levels, (x0, y0), avx2)
+}
+
+pub(crate) fn forward_53_openjph(
+    data: &mut [i32],
+    width: usize,
+    height: usize,
+    levels: u8,
+    avx2: bool,
+) -> Result<(), String> {
+    forward_53_levels::<true>(data, width, height, levels, (0, 0), avx2)
+}
+
+fn forward_53_levels<const FUSE_ROWS: bool>(
+    data: &mut [i32],
+    width: usize,
+    height: usize,
+    levels: u8,
+    (x0, y0): (i32, i32),
+    avx2: bool,
+) -> Result<(), String> {
     if width == 0 || height == 0 || data.len() != width * height {
         return Err("invalid reversible wavelet plane".into());
     }
@@ -51,7 +72,7 @@ pub(crate) fn forward_53(
         if current_width <= 1 && current_height <= 1 {
             break;
         }
-        forward_53_2d(
+        forward_53_2d::<FUSE_ROWS>(
             data,
             current_width as usize,
             current_height as usize,
@@ -153,7 +174,11 @@ fn forward_97_levels<const STREAM_ROWS: bool>(
             break;
         }
         if h > 1 && STREAM_ROWS {
-            forward_97_vertical_rows(data, w, h, width, avx2, &mut columns);
+            if forward_97_vertical_rows(data, w, h, width, avx2, &mut columns) {
+                w = w.div_ceil(2);
+                h = h.div_ceil(2);
+                continue;
+            }
         } else if h > 1 {
             for (parity, coeff) in [(1, ALPHA), (0, BETA), (1, GAMMA), (0, DELTA)] {
                 lift_97_columns(data, w, h, width, parity, coeff as f32, avx2);
@@ -201,6 +226,246 @@ fn forward_97_levels<const STREAM_ROWS: bool>(
     Ok(())
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn forward_97_fused_row(src: &[f32], dst: &mut [f32], scale: f32) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let (low, high) = dst.split_at_mut(src.len().div_ceil(2));
+    let step =
+        |center: f32, left: f32, right: f32, factor: f64| center + (left + right) * factor as f32;
+    let lift = |center, left, right, factor: f64| {
+        _mm256_add_ps(
+            center,
+            _mm256_mul_ps(_mm256_add_ps(left, right), _mm256_set1_ps(factor as f32)),
+        )
+    };
+    // Adjacent halves contain the last four previous and first four current samples.
+    let previous = |a, b| {
+        let border = _mm256_permute2f128_ps::<0x21>(a, b);
+        _mm256_castsi256_ps(_mm256_alignr_epi8::<12>(
+            _mm256_castps_si256(b),
+            _mm256_castps_si256(border),
+        ))
+    };
+    let raw = |i: usize| src[i] * scale;
+    let first_a = step(raw(1), raw(0), raw(2), ALPHA);
+    let first_b = step(raw(0), first_a, first_a, BETA);
+    let mut last_a = _mm256_set1_ps(first_a);
+    let mut last_b = _mm256_set1_ps(first_b);
+    let mut last_c = _mm256_setzero_ps();
+    let mut i = 1usize;
+    while i + 8 < low.len() {
+        // The extra even sample initializes the next prediction at this group's right edge.
+        // SAFETY: i+8 < low.len() leaves at least 17 source samples at 2*i.
+        let p = unsafe { src.as_ptr().add(2 * i) };
+        let (x, y) = unsafe { (_mm256_loadu_ps(p), _mm256_loadu_ps(p.add(8))) };
+        let x = _mm256_mul_ps(x, _mm256_set1_ps(scale));
+        let y = _mm256_mul_ps(y, _mm256_set1_ps(scale));
+        let even = _mm256_permute4x64_pd::<0xd8>(_mm256_castps_pd(_mm256_shuffle_ps::<0x88>(x, y)));
+        let odd = _mm256_permute4x64_pd::<0xd8>(_mm256_castps_pd(_mm256_shuffle_ps::<0xdd>(x, y)));
+        let (even, odd) = (_mm256_castpd_ps(even), _mm256_castpd_ps(odd));
+        let next = _mm256_permutevar8x32_ps(even, _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 0));
+        let next = _mm256_blend_ps::<0x80>(next, _mm256_set1_ps(raw(2 * i + 16)));
+        let a = lift(odd, even, next, ALPHA);
+        let above_a = previous(last_a, a);
+        let b = lift(even, above_a, a, BETA);
+        let above_b = previous(last_b, b);
+        let c = lift(above_a, above_b, b, GAMMA);
+        let mut above_c = previous(last_c, c);
+        if i == 1 {
+            above_c = _mm256_blend_ps::<1>(above_c, c);
+        }
+        let d = lift(above_b, above_c, c, DELTA);
+        // SAFETY: The Gamma and Delta vectors start at pair i-1. Both bands
+        // contain all eight positions because i+8 < low.len().
+        unsafe {
+            _mm256_storeu_ps(
+                high.as_mut_ptr().add(i - 1),
+                _mm256_mul_ps(c, _mm256_set1_ps(K as f32)),
+            );
+            _mm256_storeu_ps(
+                low.as_mut_ptr().add(i - 1),
+                _mm256_mul_ps(d, _mm256_set1_ps(INV_K as f32)),
+            );
+        }
+        last_a = a;
+        last_b = b;
+        last_c = c;
+        i += 8;
+    }
+    let last = |v| f32::from_bits(_mm256_extract_epi32::<7>(_mm256_castps_si256(v)) as u32);
+    let (mut a0, mut b0, mut c0) = (last(last_a), last(last_b), last(last_c));
+    while i < low.len() {
+        let even = raw(2 * i);
+        let a = if i >= high.len() {
+            a0
+        } else {
+            let next = if i + 1 < low.len() {
+                raw(2 * i + 2)
+            } else {
+                even
+            };
+            step(raw(2 * i + 1), even, next, ALPHA)
+        };
+        let b = step(even, a0, a, BETA);
+        let c = step(a0, b0, b, GAMMA);
+        let d = step(b0, if i == 1 { c } else { c0 }, c, DELTA);
+        high[i - 1] = c * K as f32;
+        low[i - 1] = d * INV_K as f32;
+        (a0, b0, c0) = (a, b, c);
+        i += 1;
+    }
+    if low.len() == high.len() {
+        let c = step(a0, b0, b0, GAMMA);
+        high[i - 1] = c * K as f32;
+        low[i - 1] = step(b0, c0, c, DELTA) * INV_K as f32;
+    } else {
+        low[i - 1] = step(b0, c0, c0, DELTA) * INV_K as f32;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn forward_97_uniform_rows(
+    data: &mut [f32],
+    width: usize,
+    height: usize,
+    stride: usize,
+    scratch: &mut Vec<f32>,
+) -> bool {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let probe = |row: &[f32]| {
+        [1, width / 4, width / 2, 3 * width / 4, width - 1]
+            .into_iter()
+            .all(|i| row[i].to_bits() == row[0].to_bits())
+    };
+    let rows = &data[..height * stride];
+    if !rows
+        .chunks_exact(stride)
+        .step_by((height / 8).max(1))
+        .any(probe)
+    {
+        return false;
+    }
+    let mut constant: Vec<Option<f32>> = rows
+        .chunks_exact(stride)
+        .map(|row| {
+            if !probe(row) {
+                return None;
+            }
+            let word = row[0].to_bits();
+            let target = _mm256_set1_epi32(word as i32);
+            let (groups, tail) = row[..width].as_chunks::<8>();
+            for group in groups {
+                // SAFETY: This group contains eight f32 words.
+                let v = unsafe { _mm256_loadu_si256(group.as_ptr().cast()) };
+                if _mm256_movemask_epi8(_mm256_cmpeq_epi32(target, v)) != -1 {
+                    return None;
+                }
+            }
+            tail.iter().all(|x| x.to_bits() == word).then_some(row[0])
+        })
+        .collect();
+    if constant.iter().filter(|v| v.is_some()).count() < height.div_ceil(8) {
+        return false;
+    }
+    let mut dirty = vec![false; height];
+    for odd in (1..height + 4).step_by(2) {
+        for (lag, coeff) in [ALPHA, BETA, GAMMA, DELTA].into_iter().enumerate() {
+            let y = odd.wrapping_sub(lag);
+            if y >= height {
+                continue;
+            }
+            let above = if y == 0 { 1 } else { y - 1 };
+            let below = if y + 1 == height { above } else { y + 1 };
+            if let (Some(c), Some(a), Some(b)) = (constant[y], constant[above], constant[below]) {
+                constant[y] = Some(c + (a + b) * coeff as f32);
+                dirty[y] = true;
+                continue;
+            }
+            // A previous scalar lift deferred filling a uniform row. A mixed
+            // neighborhood needs its samples; untouched uniform neighbors remain known.
+            for line in [y, above, below] {
+                if dirty[line] {
+                    data[line * stride..][..width].fill(constant[line].unwrap());
+                    dirty[line] = false;
+                }
+            }
+            constant[y] = None;
+            forward_97_lift_row(data, width, height, stride, y, coeff as f32, true);
+        }
+    }
+    let low = height.div_ceil(2);
+    permute_transform_rows(
+        data,
+        width,
+        height,
+        stride,
+        scratch,
+        |y| {
+            let (source, scale) = forward_97_source_row(y, low);
+            (source, (scale, constant[source]))
+        },
+        |dst, src, (scale, uniform)| {
+            if let Some(value) = uniform {
+                // Symmetric extension keeps both neighbors equal at every edge.
+                // Preserve the rounding sequence, including signed zeros.
+                let v = value * scale;
+                let a = v + (v + v) * ALPHA as f32;
+                let b = v + (a + a) * BETA as f32;
+                let c = a + (b + b) * GAMMA as f32;
+                let d = b + (c + c) * DELTA as f32;
+                let (lo, hi) = dst.split_at_mut(width.div_ceil(2));
+                lo.fill(d * INV_K as f32);
+                hi.fill(c * K as f32);
+            } else {
+                // SAFETY: Caller detected AVX2, both slices have width >= 128.
+                unsafe { forward_97_fused_row(src, dst, scale) };
+            }
+        },
+    );
+    true
+}
+
+fn forward_97_source_row(y: usize, low_rows: usize) -> (usize, f32) {
+    if y < low_rows {
+        (2 * y, INV_K as f32)
+    } else {
+        (2 * (y - low_rows) + 1, K as f32)
+    }
+}
+
+#[inline]
+fn forward_97_lift_row(
+    data: &mut [f32],
+    width: usize,
+    height: usize,
+    stride: usize,
+    y: usize,
+    coefficient: f32,
+    avx2: bool,
+) {
+    let (before, rest) = data.split_at_mut(y * stride);
+    let (current, after) = rest.split_at_mut(stride);
+    let above = if y == 0 {
+        &after[..width]
+    } else {
+        &before[before.len() - stride..][..width]
+    };
+    let below = if y + 1 == height {
+        above
+    } else {
+        &after[..width]
+    };
+    lift_97_band(&mut current[..width], above, below, coefficient, avx2);
+}
+
 fn forward_97_vertical_rows(
     data: &mut [f32],
     width: usize,
@@ -208,7 +473,14 @@ fn forward_97_vertical_rows(
     stride: usize,
     avx2: bool,
     scratch: &mut Vec<f32>,
-) {
+) -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if width >= 128 && height >= 8 && avx2 {
+        // SAFETY: The caller detected AVX2, and the plane fits height * stride.
+        if unsafe { forward_97_uniform_rows(data, width, height, stride, scratch) } {
+            return true;
+        }
+    }
     // Stagger the four lifting steps so each neighbor has completed the
     // preceding step while the rows are still in cache.
     for odd in (1..height + 4).step_by(2) {
@@ -217,32 +489,66 @@ fn forward_97_vertical_rows(
             if y >= height {
                 continue;
             }
-            let (before, rest) = data.split_at_mut(y * stride);
-            let (current, after) = rest.split_at_mut(stride);
-            let above = if y == 0 {
-                &after[..width]
-            } else {
-                &before[before.len() - stride..][..width]
-            };
-            let below = if y + 1 == height {
-                above
-            } else {
-                &after[..width]
-            };
-            lift_97_band(
-                &mut current[..width],
-                above,
-                below,
-                coefficient as f32,
-                avx2,
-            );
+            forward_97_lift_row(data, width, height, stride, y, coefficient as f32, avx2);
         }
     }
+    let source_row = |destination| forward_97_source_row(destination, height.div_ceil(2));
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if width >= 32 && avx2 {
+        permute_transform_rows(
+            data,
+            width,
+            height,
+            stride,
+            scratch,
+            source_row,
+            |dst, src, scale| {
+                // SAFETY: The caller detects AVX2; src and dst each have width >= 32.
+                unsafe { forward_97_fused_row(src, dst, scale) };
+            },
+        );
+        return true;
+    }
+    permute_rows(data, width, height, stride, scratch, source_row);
+    false
+}
+
+fn permute_rows<T: Copy + Default + std::ops::Mul<Output = T>>(
+    data: &mut [T],
+    width: usize,
+    height: usize,
+    stride: usize,
+    scratch: &mut Vec<T>,
+    source_row: impl Fn(usize) -> (usize, T),
+) {
+    permute_transform_rows(
+        data,
+        width,
+        height,
+        stride,
+        scratch,
+        source_row,
+        |dst, src, scale| {
+            for (out, &v) in dst.iter_mut().zip(src) {
+                *out = v * scale;
+            }
+        },
+    );
+}
+
+fn permute_transform_rows<T: Copy + Default, Metadata>(
+    data: &mut [T],
+    width: usize,
+    height: usize,
+    stride: usize,
+    scratch: &mut Vec<T>,
+    source_row: impl Fn(usize) -> (usize, Metadata),
+    convert: impl Fn(&mut [T], &[T], Metadata),
+) {
     // Separate the low and high rows in-place, scaling each row once as it
     // moves to its subband. One scratch row closes each permutation cycle.
-    let low_rows = height.div_ceil(2);
     let mut visited = vec![false; height];
-    scratch.resize(width, 0.0);
+    scratch.resize(width, T::default());
     for first in 0..height {
         if visited[first] {
             continue;
@@ -251,12 +557,8 @@ fn forward_97_vertical_rows(
         let mut destination = first;
         loop {
             visited[destination] = true;
-            let (source, scale) = if destination < low_rows {
-                (2 * destination, INV_K as f32)
-            } else {
-                (2 * (destination - low_rows) + 1, K as f32)
-            };
-            let (dst, src): (&mut [f32], &[f32]) = if source == first {
+            let (source, scale) = source_row(destination);
+            let (dst, src): (&mut [T], &[T]) = if source == first {
                 (
                     &mut data[destination * stride..destination * stride + width],
                     scratch,
@@ -274,9 +576,7 @@ fn forward_97_vertical_rows(
                     &after[..width],
                 )
             };
-            for (out, &v) in dst.iter_mut().zip(src) {
-                *out = v * scale;
-            }
+            convert(dst, src, scale);
             if source == first {
                 break;
             }
@@ -349,15 +649,286 @@ pub(crate) fn inverse_97_openjph(
     height: usize,
     levels: u8,
 ) -> Result<(), String> {
-    inverse_97_with_gains(
-        data,
-        width,
-        height,
-        levels,
-        [K as f32, INV_K as f32],
-        [-DELTA as f32, -GAMMA as f32, -BETA as f32, -ALPHA as f32],
-        avx2_available(),
-    )
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(data.len()) {
+        return Err("invalid irreversible wavelet plane".into());
+    }
+    let avx2 = avx2_available();
+    let gains = [K as f32, INV_K as f32];
+    let steps = [-DELTA as f32, -GAMMA as f32, -BETA as f32, -ALPHA as f32];
+    let mut sizes = Vec::new();
+    let (mut w, mut h) = (width, height);
+    for _ in 0..levels {
+        if w == 1 && h == 1 {
+            break;
+        }
+        sizes.push((w, h));
+        (w, h) = (w.div_ceil(2), h.div_ceil(2));
+    }
+    let mut scratch = Vec::new();
+    for (w, h) in sizes.into_iter().rev() {
+        if w > 1 {
+            scratch.resize(w, 0.0);
+            for row in data.chunks_exact_mut(width).take(h) {
+                let row = &mut row[..w];
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                if avx2 && w >= 8 {
+                    // SAFETY: AVX2 is available and scratch holds one full row.
+                    unsafe { inverse_97_line_avx2(row, &mut scratch, gains, steps) };
+                    continue;
+                }
+                inverse_97_subbands(row, &mut scratch, gains, steps, lift_97_row_fallback);
+            }
+        }
+        if h > 1 {
+            let low = h.div_ceil(2);
+            permute_rows(data, w, h, width, &mut scratch, |y| {
+                (y / 2 + (y & 1) * low, gains[y & 1])
+            });
+            // An even row starts synthesis. Each later step follows one row behind,
+            // after both adjacent rows have completed the preceding step.
+            for even in (0..h + 3).step_by(2) {
+                for (lag, coefficient) in steps.into_iter().enumerate() {
+                    let y = even.wrapping_sub(lag);
+                    if y >= h {
+                        continue;
+                    }
+                    let (before, rest) = data.split_at_mut(y * width);
+                    let (current, after) = rest.split_at_mut(width);
+                    let above = if y == 0 {
+                        &after[..w]
+                    } else {
+                        &before[before.len() - width..][..w]
+                    };
+                    let below = if y + 1 == h { above } else { &after[..w] };
+                    lift_97_band(&mut current[..w], above, below, coefficient, avx2);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Vertical layout shared by HT code-block reconstruction and wavelet synthesis.
+pub(crate) struct HtWaveletLayout {
+    width: usize,
+    height: usize,
+    levels: u8,
+    interleaved: bool,
+}
+
+pub(crate) struct HtBandRows {
+    packed_origin: usize,
+    first_row: usize,
+    row_step: usize,
+    width: usize,
+}
+
+impl HtBandRows {
+    pub(crate) fn block(&self, x: usize, y: usize) -> (usize, usize) {
+        // Geometry provides the origin of a nonempty block within this band.
+        let row = self.first_row + (y - self.packed_origin) * self.row_step;
+        (row * self.width + x, self.row_step * self.width)
+    }
+}
+
+impl HtWaveletLayout {
+    // The caller has validated the full plane area and a zero tile origin.
+    pub(crate) fn new(width: usize, height: usize, levels: u8) -> Self {
+        Self {
+            width,
+            height,
+            levels,
+            interleaved: levels <= 16 && width >= 32 && height >= 2 && avx2_available(),
+        }
+    }
+
+    pub(crate) fn band_rows(&self, resolution: u8, orientation: u8) -> HtBandRows {
+        if !self.interleaved {
+            return HtBandRows {
+                packed_origin: 0,
+                first_row: 0,
+                row_step: 1,
+                width: self.width,
+            };
+        }
+        let scale = 1usize << (self.levels - resolution);
+        let step = if resolution == 0 { scale } else { 2 * scale };
+        let high = resolution != 0 && orientation >= 2;
+        HtBandRows {
+            packed_origin: if high { self.height.div_ceil(step) } else { 0 },
+            first_row: if high { scale } else { 0 },
+            // A one-row band has no second row. Cap the unused stride so its
+            // multiplication by width stays within the validated plane area.
+            row_step: step.min(self.height),
+            width: self.width,
+        }
+    }
+
+    // Keep the low and high rows interleaved so analysis and cleanup can
+    // address the same subbands without permuting the coefficient plane.
+    pub(crate) fn forward_53(&self, data: &mut [i32]) -> Result<(), String> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if self.interleaved {
+            if self.width.checked_mul(self.height) != Some(data.len()) {
+                return Err("invalid reversible wavelet plane".into());
+            }
+            if self.levels == 0 {
+                return Ok(());
+            }
+            let mut scratch = vec![0; self.width];
+            for level in 0..self.levels {
+                let scale = 1usize << level;
+                let width = self.width.div_ceil(scale);
+                let height = self.height.div_ceil(scale);
+                if width == 1 && height == 1 {
+                    break;
+                }
+                let stride = scale.min(self.height) * self.width;
+                // SAFETY: Interleaved layout requires AVX2. The validated plane
+                // contains each active row, and scratch spans its width.
+                unsafe {
+                    forward_53_interleaved(data, width, height, stride, &mut scratch[..width])
+                };
+            }
+            return Ok(());
+        }
+        forward_53_openjph(data, self.width, self.height, self.levels, avx2_available())
+    }
+
+    /// Reconstructs the reversible plane, optionally leaving the full-size
+    /// level for the RGB writer to consume as soon as each pair is ready.
+    pub(crate) fn inverse_53(&self, data: &mut [i32], defer_last: bool) -> Result<(), String> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if self.interleaved {
+            return self.synthesize::<_, 2>(
+                data,
+                u8::from(defer_last),
+                |row, scratch, _| {
+                    if row.len() >= 32 {
+                        // SAFETY: Interleaved layout requires AVX2 and scratch spans this row.
+                        unsafe { inverse_53_subbands_avx2(row, scratch) };
+                    } else if row.len() > 1 {
+                        inverse_53_row(row, scratch, true);
+                        row.copy_from_slice(scratch);
+                    }
+                },
+                |step, row, above, below, edge| {
+                    // SAFETY: Interleaved layout requires AVX2; all rows have equal width.
+                    unsafe {
+                        if step == 0 {
+                            lift_53_row_avx2::<false, true>(row, above, below, edge);
+                        } else {
+                            lift_53_row_avx2::<true, true>(row, above, below, edge);
+                        }
+                    }
+                },
+            );
+        }
+        debug_assert!(!defer_last);
+        inverse_53(
+            data,
+            self.width,
+            self.height,
+            self.levels,
+            0,
+            0,
+            avx2_available(),
+        )
+    }
+
+    pub(crate) fn inverse_97(&self, data: &mut [f32]) -> Result<(), String> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if self.interleaved {
+            let gains = [K as f32, INV_K as f32];
+            let steps = [-DELTA as f32, -GAMMA as f32, -BETA as f32, -ALPHA as f32];
+            return self.synthesize::<_, 4>(
+                data,
+                0,
+                |row, scratch, vertical_band| {
+                    match (row, vertical_band) {
+                        ([sample], Some(band)) => *sample *= gains[band],
+                        ([_], None) => {}
+                        (row, band) => {
+                            // SAFETY: The interleaved layout requires AVX2 and
+                            // scratch spans the row. Apply vertical scaling
+                            // while writing out the horizontal samples.
+                            unsafe {
+                                if let Some(band) = band {
+                                    inverse_97_line_finish_avx2(row, scratch, gains, steps, |v| {
+                                        v * gains[band]
+                                    });
+                                } else {
+                                    inverse_97_line_avx2(row, scratch, gains, steps);
+                                }
+                            }
+                        }
+                    }
+                },
+                |step, row, above, below, _| lift_97_band(row, above, below, steps[step], true),
+            );
+        }
+        inverse_97_openjph(data, self.width, self.height, self.levels)
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn synthesize<T: Copy + Default, const STAGES: usize>(
+        &self,
+        data: &mut [T],
+        first_level: u8,
+        prepare_row: impl Fn(&mut [T], &mut [T], Option<usize>),
+        lift: impl Fn(usize, &mut [T], &[T], &[T], bool),
+    ) -> Result<(), String> {
+        if self.width.checked_mul(self.height) != Some(data.len()) {
+            return Err("invalid HTJ2K wavelet plane".into());
+        }
+        if self.levels <= first_level {
+            return Ok(());
+        }
+        let mut scratch = vec![T::default(); self.width];
+        for level in (first_level..self.levels).rev() {
+            let scale = 1usize << level;
+            let (w, h) = (self.width.div_ceil(scale), self.height.div_ceil(scale));
+            if w == 1 && h == 1 {
+                continue;
+            }
+            let pitch = scale.min(self.height) * self.width;
+            // The low/high rows are already interleaved. Synthesize each horizontal
+            // pair before the first vertical lift, then advance the dependent lifts
+            // one row apart. The extra iterations drain the bottom edge.
+            for even in (0..h + STAGES - 1).step_by(2) {
+                for y in even..(even + 2).min(h) {
+                    let row = &mut data[y * pitch..][..w];
+                    prepare_row(row, &mut scratch[..w], (h > 1).then_some(y & 1));
+                }
+                if h == 1 {
+                    continue;
+                }
+                for lag in 0..STAGES {
+                    let Some(y) = even.checked_sub(lag).filter(|&y| y < h) else {
+                        continue;
+                    };
+                    let (before, rest) = data.split_at_mut(y * pitch);
+                    let (row, after) = rest.split_at_mut(w);
+                    let above = if y == 0 {
+                        &after[pitch - w..][..w]
+                    } else {
+                        &before[before.len() - pitch..][..w]
+                    };
+                    let below = if y + 1 == h {
+                        above
+                    } else {
+                        &after[pitch - w..][..w]
+                    };
+                    lift(lag, row, above, below, y == 0 || y + 1 == h);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn can_defer_last_53(&self) -> bool {
+        self.interleaved && self.levels != 0
+    }
 }
 
 pub(crate) fn inverse_97_openjpeg(
@@ -432,7 +1003,84 @@ fn split_length(length: i32, even: bool) -> i32 {
     }
 }
 
-fn forward_53_2d(
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn forward_53_interleaved(
+    data: &mut [i32],
+    width: usize,
+    height: usize,
+    stride: usize,
+    scratch: &mut [i32],
+) {
+    let pack = |row: &mut [i32], scratch: &mut [i32]| {
+        if width >= 32 {
+            // SAFETY: The caller selected AVX2 and scratch spans the row.
+            unsafe { forward_53_fused_row(row, scratch) };
+        } else if width > 1 {
+            forward_53_row(row, scratch, true);
+        } else {
+            return;
+        }
+        row.copy_from_slice(scratch);
+    };
+    if height == 1 {
+        pack(&mut data[..width], scratch);
+        return;
+    }
+    for y in (0..height).step_by(2) {
+        let (above, rest) = data.split_at_mut(y * stride);
+        let (_, previous) = above.split_at_mut(above.len().saturating_sub(stride));
+        let (current, below) = rest.split_at_mut(width);
+        let (odd, next) = if y + 1 < height {
+            below[stride - width..].split_at_mut(width)
+        } else {
+            (&mut [][..], below)
+        };
+        if y > 0 && y + 2 < height {
+            let previous = &mut previous[..width];
+            let next = &next[stride - width..][..width];
+            // Update each even sample while the new odd prediction is still in a register.
+            for (((even, odd), &previous), &next) in
+                current.iter_mut().zip(odd).zip(previous.iter()).zip(next)
+            {
+                *odd -= (*even + next) >> 1;
+                *even += (previous + *odd + 2) >> 2;
+            }
+            pack(previous, scratch);
+            pack(current, scratch);
+            continue;
+        }
+        if y + 1 < height {
+            if y + 2 < height {
+                let next = &next[stride - width..][..width];
+                lift_53_row::<true, false>(odd, current, next, false);
+            } else {
+                lift_53_row::<true, false>(odd, current, current, true);
+            }
+        }
+        // Once the even row has used both predictions, the preceding odd
+        // row and this even row can be packed horizontally while still hot.
+        if y == 0 {
+            lift_53_row::<false, false>(current, odd, odd, true);
+        } else {
+            let previous = &mut previous[..width];
+            let at_end = y + 1 == height;
+            lift_53_row::<false, false>(
+                current,
+                previous,
+                if at_end { previous } else { odd },
+                at_end,
+            );
+            pack(previous, scratch);
+        }
+        pack(current, scratch);
+        if y + 2 == height {
+            pack(odd, scratch);
+        }
+    }
+}
+
+fn forward_53_2d<const FUSE_ROWS: bool>(
     data: &mut [i32],
     width: usize,
     height: usize,
@@ -441,7 +1089,30 @@ fn forward_53_2d(
     (columns, row): (&mut Vec<i32>, &mut Vec<i32>),
     avx2: bool,
 ) {
-    if height > 1 {
+    if height > 1 && even_column && width >= 128 {
+        lift_53_columns::<true, false>(data, width, height, stride, 1, avx2);
+        lift_53_columns::<false, false>(data, width, height, stride, 0, avx2);
+        let low = height.div_ceil(2);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if FUSE_ROWS && even_row && avx2 && avx2_available() {
+            permute_transform_rows(
+                data,
+                width,
+                height,
+                stride,
+                columns,
+                |y| (if y < low { 2 * y } else { 2 * (y - low) + 1 }, 1),
+                |dst, src, _| {
+                    // SAFETY: The caller checks AVX2; width >= 128 and both rows have width samples.
+                    unsafe { forward_53_fused_row(src, dst) };
+                },
+            );
+            return;
+        }
+        permute_rows(data, width, height, stride, columns, |y| {
+            (if y < low { 2 * y } else { 2 * (y - low) + 1 }, 1)
+        });
+    } else if height > 1 {
         // Work on a contiguous group of columns so each plane access takes
         // advantage of the cache line and each lifting step spans adjacent samples.
         const COLUMN_GROUP: usize = 32;
@@ -578,9 +1249,16 @@ fn inverse_53_2d(
     }
     if height > 1 {
         let low = usize::from(!even_column);
-        reorder_columns::<true, _>(data, width, height, stride, low, columns, |_, dst, src| {
-            dst.copy_from_slice(src)
-        });
+        if even_column && width >= 128 {
+            let low_rows = height.div_ceil(2);
+            permute_rows(data, width, height, stride, columns, |y| {
+                (y / 2 + (y & 1) * low_rows, 1)
+            });
+        } else {
+            reorder_columns::<true, _>(data, width, height, stride, low, columns, |_, dst, src| {
+                dst.copy_from_slice(src)
+            });
+        }
         lift_53_columns::<false, true>(data, width, height, stride, low, avx2);
         lift_53_columns::<true, true>(data, width, height, stride, 1 - low, avx2);
     }
@@ -655,6 +1333,76 @@ fn for_each_lifting_row<T>(
     }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn forward_53_fused_row(src: &[i32], dst: &mut [i32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let (lo, hi) = dst.split_at_mut(src.len().div_ceil(2));
+    let mut p = 0;
+    let mut carry = 0;
+    // A full group uses 16 pixels and the first even pixel of the next group.
+    while p + 8 < lo.len() {
+        // SAFETY: The loop bound leaves at least 17 samples at 2*p.
+        let (a, b) = unsafe {
+            (
+                _mm256_loadu_ps(src.as_ptr().add(2 * p).cast()),
+                _mm256_loadu_ps(src.as_ptr().add(2 * p + 8).cast()),
+            )
+        };
+        let even =
+            _mm256_permute4x64_epi64::<0xd8>(_mm256_castps_si256(_mm256_shuffle_ps::<0x88>(a, b)));
+        let odd =
+            _mm256_permute4x64_epi64::<0xd8>(_mm256_castps_si256(_mm256_shuffle_ps::<0xdd>(a, b)));
+        let next = _mm256_insert_epi32::<7>(
+            _mm256_permutevar8x32_epi32(even, _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 0)),
+            src[2 * p + 16],
+        );
+        let high = _mm256_sub_epi32(odd, _mm256_srai_epi32::<1>(_mm256_add_epi32(even, next)));
+        if p == 0 {
+            carry = _mm256_extract_epi32::<0>(high);
+        }
+        let prev = _mm256_insert_epi32::<0>(
+            _mm256_permutevar8x32_epi32(high, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6)),
+            carry,
+        );
+        carry = _mm256_extract_epi32::<7>(high);
+        let update = _mm256_srai_epi32::<2>(_mm256_add_epi32(
+            _mm256_add_epi32(prev, high),
+            _mm256_set1_epi32(2),
+        ));
+        // SAFETY: Both bands contain at least eight samples at p.
+        unsafe {
+            _mm256_storeu_si256(hi.as_mut_ptr().add(p).cast(), high);
+            _mm256_storeu_si256(
+                lo.as_mut_ptr().add(p).cast(),
+                _mm256_add_epi32(even, update),
+            );
+        }
+        p += 8;
+    }
+    for i in p..hi.len() {
+        let even = src[2 * i];
+        let prediction = if i + 1 < lo.len() {
+            (even + src[2 * i + 2]) >> 1
+        } else {
+            even
+        };
+        let high = src[2 * i + 1] - prediction;
+        if i == 0 {
+            carry = high;
+        }
+        lo[i] = even + ((carry + high + 2) >> 2);
+        hi[i] = high;
+        carry = high;
+    }
+    if lo.len() > hi.len() {
+        lo[hi.len()] = src[src.len() - 1] + ((carry + carry + 2) >> 2);
+    }
+}
+
 fn forward_53_row(data: &[i32], output: &mut [i32], even: bool) {
     let length = data.len();
     if even {
@@ -702,6 +1450,117 @@ fn forward_53_row(data: &[i32], output: &mut [i32], even: bool) {
         output[index] = data[2 * index + 1]
             + ((output[low_count + index] + output[low_count + index] + 2) >> 2);
     }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn inverse_53_horizontal_to(line: &[i32], output: &mut [i32]) {
+    // SAFETY: The caller requires AVX2, and the output has the same length as the input.
+    unsafe { inverse_53_horizontal::<false>(line, output, &mut []) };
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn inverse_53_horizontal_to_i16(line: &[i32], output: &mut [i16]) -> bool {
+    // SAFETY: The caller requires AVX2, and the output has the same length as the input.
+    unsafe { inverse_53_horizontal::<true>(line, &mut [], output) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn inverse_53_horizontal<const NARROW: bool>(
+    line: &[i32],
+    wide: &mut [i32],
+    narrow: &mut [i16],
+) -> bool {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    debug_assert_eq!(line.len(), if NARROW { narrow.len() } else { wide.len() });
+    debug_assert!(line.len() >= 2);
+    let (low, high) = line.split_at(line.len().div_ceil(2));
+    let mut i = 1;
+    let mut previous = _mm256_set1_epi32(low[0] - ((high[0] + 1) >> 1));
+    let two = _mm256_set1_epi32(2);
+    let low_ptr = low.as_ptr();
+    let high_ptr = high.as_ptr();
+    let mut out_of_range = _mm256_setzero_si256();
+    while i + 8 <= high.len() {
+        // The full group loads high[i - 1..i + 8] and low[i..i + 8].
+        let (left, right, base) = unsafe {
+            (
+                _mm256_loadu_si256(high_ptr.add(i - 1).cast()),
+                _mm256_loadu_si256(high_ptr.add(i).cast()),
+                _mm256_loadu_si256(low_ptr.add(i).cast()),
+            )
+        };
+        let update = _mm256_srai_epi32::<2>(_mm256_add_epi32(_mm256_add_epi32(left, right), two));
+        let even_next = _mm256_sub_epi32(base, update);
+        let bridge = _mm256_permute2x128_si256::<0x21>(previous, even_next);
+        let even = _mm256_alignr_epi8::<12>(even_next, bridge);
+        let odd = _mm256_add_epi32(
+            left,
+            _mm256_srai_epi32::<1>(_mm256_add_epi32(even, even_next)),
+        );
+        let a = _mm256_unpacklo_epi32(even, odd);
+        let b = _mm256_unpackhi_epi32(even, odd);
+        // Eight pairs start at an index one below the next even vector.
+        unsafe {
+            if NARROW {
+                let packed = _mm256_packs_epi32(a, b);
+                // Saturation to i16 also yields values outside the signed 13-bit range.
+                let range = _mm256_xor_si256(
+                    _mm256_srai_epi16::<12>(packed),
+                    _mm256_srai_epi16::<15>(packed),
+                );
+                out_of_range = _mm256_or_si256(out_of_range, range);
+                _mm256_storeu_si256(narrow.as_mut_ptr().add(2 * (i - 1)).cast(), packed);
+            } else {
+                let dest = wide.as_mut_ptr().add(2 * (i - 1));
+                _mm256_storeu_si256(dest.cast(), _mm256_permute2x128_si256::<0x20>(a, b));
+                _mm256_storeu_si256(dest.add(8).cast(), _mm256_permute2x128_si256::<0x31>(a, b));
+            }
+        }
+        previous = even_next;
+        i += 8;
+    }
+    if NARROW && _mm256_testz_si256(out_of_range, out_of_range) == 0 {
+        return false;
+    }
+    let mut even = _mm256_extract_epi32::<7>(previous);
+    for j in i - 1..high.len() {
+        let next = if j + 1 < high.len() {
+            low[j + 1] - ((high[j] + high[j + 1] + 2) >> 2)
+        } else if low.len() > high.len() {
+            low[j + 1] - ((high[j] + 1) >> 1)
+        } else {
+            even
+        };
+        let odd = high[j] + ((even + next) >> 1);
+        if NARROW {
+            if !(-4096..4096).contains(&even) || !(-4096..4096).contains(&odd) {
+                return false;
+            }
+            narrow[2 * j] = even as i16;
+            narrow[2 * j + 1] = odd as i16;
+        } else {
+            wide[2 * j] = even;
+            wide[2 * j + 1] = odd;
+        }
+        even = next;
+    }
+    if low.len() > high.len() {
+        if NARROW {
+            if !(-4096..4096).contains(&even) {
+                return false;
+            }
+            narrow[line.len() - 1] = even as i16;
+        } else {
+            wide[line.len() - 1] = even;
+        }
+    }
+    true
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -912,9 +1771,28 @@ fn inverse_97_2d<T>(
 fn inverse_97_subbands<T>(
     line: &mut [T],
     output: &mut [T],
+    gains: [T; 2],
+    steps: [T; 4],
+    lift: impl FnMut(&mut [T], &[T], &[T], T),
+) where
+    T: 'static
+        + Copy
+        + std::ops::Add<Output = T>
+        + std::ops::Mul<Output = T>
+        + std::ops::AddAssign
+        + std::ops::MulAssign,
+{
+    inverse_97_subbands_finish(line, output, gains, steps, lift, |value| value);
+}
+
+#[inline(always)]
+fn inverse_97_subbands_finish<T>(
+    line: &mut [T],
+    output: &mut [T],
     [low_gain, high_gain]: [T; 2],
     [first, second, third, fourth]: [T; 4],
     mut lift: impl FnMut(&mut [T], &[T], &[T], T),
+    finish: impl Fn(T) -> T,
 ) where
     T: 'static
         + Copy
@@ -950,11 +1828,11 @@ fn inverse_97_subbands<T>(
 
     let (pairs, tail) = output.as_chunks_mut::<2>();
     for (pair, (&low, &high)) in pairs.iter_mut().zip(low.iter().zip(high.iter())) {
-        pair[0] = low;
-        pair[1] = high;
+        pair[0] = finish(low);
+        pair[1] = finish(high);
     }
     if let [last] = tail {
-        *last = low[last_low];
+        *last = finish(low[last_low]);
     }
     line.copy_from_slice(output);
 }
@@ -971,6 +1849,18 @@ where
         + std::ops::MulAssign,
 {
     inverse_97_subbands(line, output, gains, steps, lift_97_row);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn inverse_97_line_finish_avx2(
+    line: &mut [f32],
+    output: &mut [f32],
+    gains: [f32; 2],
+    steps: [f32; 4],
+    finish: impl Fn(f32) -> f32,
+) {
+    inverse_97_subbands_finish(line, output, gains, steps, lift_97_row, finish);
 }
 
 #[inline]
@@ -1179,6 +2069,30 @@ fn encode_step_97(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_inverse_matches_band_synthesis_at_every_edge() {
+        let gains = [K as f32, INV_K as f32];
+        let steps = [-DELTA as f32, -GAMMA as f32, -BETA as f32, -ALPHA as f32];
+        for width in [1, 2, 7, 16, 33, 512] {
+            for height in [1, 2, 3, 8, 17, 256] {
+                let mut expected: Vec<_> = (0..width * height)
+                    .map(|i| ((i * 757 + 41) % 997) as f32 - 498.0)
+                    .collect();
+                let mut actual = expected.clone();
+                inverse_97_with_gains(&mut expected, width, height, 5, gains, steps, false)
+                    .unwrap();
+                inverse_97_openjph(&mut actual, width, height, 5).unwrap();
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{width}x{height}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn streamed_vertical_lifting_preserves_every_coefficient() {
@@ -1439,6 +2353,8 @@ mod tests {
             (13, 9, 2),
             (32, 32, 5),
             (65, 49, 4),
+            (128, 8, 3),
+            (259, 17, 3),
         ] {
             let source = pattern(w, h);
             let mut plane = source.clone();
@@ -1475,6 +2391,66 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(plane, source, "{width}x{height} origin ({x0}, {y0})");
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn uniform_row_analysis_preserves_signed_zeros_and_mixed_neighbors() {
+        if !avx2_available() {
+            return;
+        }
+        for (width, height) in [(128, 8), (129, 15), (143, 18), (256, 31)] {
+            let mut plane = vec![0.0; width * height];
+            for (y, row) in plane.chunks_exact_mut(width).enumerate() {
+                row.fill([0.0, -0.0, 0.375, -0.875][y % 4]);
+            }
+            // Some mixed rows pass the probes, including a signed-zero difference and
+            // a discrepancy at the last unprobed lane of an odd-width row.
+            plane[2] = -0.0;
+            plane[width + 3] = 0.0;
+            plane[width * (height / 2) + width - 2] = 0.125;
+            plane[width * height - 1] = -0.25;
+            let mut expected = plane.clone();
+            forward_97_openjph(&mut expected, width, height, 1, false).unwrap();
+            // SAFETY: AVX2 was detected; the complete plane meets the kernel's size limits.
+            let used = unsafe {
+                forward_97_uniform_rows(&mut plane, width, height, width, &mut Vec::new())
+            };
+            assert!(used);
+            for (index, (a, b)) in expected.iter().zip(plane).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "sample {index} at {width}x{height}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ht_fused_analysis_matches_scalar_at_row_and_vector_boundaries() {
+        if !avx2_available() {
+            return;
+        }
+        for width in [31, 32, 33, 47, 48, 49, 127, 128, 129, 255, 256, 257] {
+            for height in [1, 2, 3, 4, 9, 16] {
+                let source: Vec<i32> = (0..width * height)
+                    .map(|i| ((i * 193 + i * i * 13) % 65536) as i32 - 32768)
+                    .collect();
+                let (mut scalar, mut fused) = (source.clone(), source.clone());
+                forward_53_openjph(&mut scalar, width, height, 3, false).unwrap();
+                forward_53_openjph(&mut fused, width, height, 3, true).unwrap();
+                assert_eq!(scalar, fused, "5/3 at {width}x{height}");
+
+                let mut scalar: Vec<f32> = source.iter().map(|&v| v as f32 / 65536.0).collect();
+                let mut fused = scalar.clone();
+                forward_97_openjph(&mut scalar, width, height, 3, false).unwrap();
+                forward_97_openjph(&mut fused, width, height, 3, true).unwrap();
+                for (a, b) in scalar.iter().zip(fused) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "9/7 at {width}x{height}");
+                }
             }
         }
     }

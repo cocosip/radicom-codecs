@@ -276,28 +276,30 @@ pub(crate) const VLC_TABLE_1_SOURCE: &[u16] = &[
     7, 0xF, 0x1, 0xF, 0x4, 0x1C, 5,
 ];
 
-pub(crate) fn vlc_decode_table(source: &[u16]) -> Vec<u16> {
-    let mut table = vec![0u16; 1024];
-    for (i, slot) in table.iter_mut().enumerate() {
-        let codeword = (i & 0x7F) as u16;
-        let context = (i >> 7) as u16;
-        let mut offset = 0;
-        while offset + 6 < source.len() {
-            if source[offset] == context {
-                let length = source[offset + 6];
-                if source[offset + 5] == (codeword & ((1u16 << length) - 1)) {
-                    *slot = (source[offset + 1] << 4)
-                        | (source[offset + 2] << 3)
-                        | (source[offset + 3] << 12)
-                        | (source[offset + 4] << 8)
-                        | length;
-                }
-            }
-            offset += 7;
+const fn vlc_decode_table(source: &[u16]) -> [u16; 1024] {
+    let mut table = [0; 1024];
+    let mut offset = 0;
+    while offset + 6 < source.len() {
+        let context = source[offset] as usize * 128;
+        let length = source[offset + 6];
+        let packed = (source[offset + 1] << 4)
+            | (source[offset + 2] << 3)
+            | (source[offset + 3] << 12)
+            | (source[offset + 4] << 8)
+            | length;
+        let mut code = source[offset + 5] as usize;
+        // All lookahead values with this low-bit prefix decode to the same tuple.
+        while code < 128 {
+            table[context + code] = packed;
+            code += 1 << length;
         }
+        offset += 7;
     }
     table
 }
+
+pub(super) static VLC_INITIAL: [u16; 1024] = vlc_decode_table(VLC_TABLE_0_SOURCE);
+pub(super) static VLC_LATER: [u16; 1024] = vlc_decode_table(VLC_TABLE_1_SOURCE);
 
 pub(crate) const UVLC_DECODE_PREFIXES: [u16; 8] = [
     3 | (5 << 2) | (5 << 5),
@@ -310,13 +312,14 @@ pub(crate) const UVLC_DECODE_PREFIXES: [u16; 8] = [
     1 | (0 << 2) | (1 << 5),
 ];
 
-pub(crate) fn uvlc_table_0() -> Vec<u16> {
-    let mut table = vec![0u16; 320];
-    for (i, slot) in table.iter_mut().enumerate() {
+const fn uvlc_table_0() -> [u16; 320] {
+    let mut table = [0; 320];
+    let mut i = 0;
+    while i < table.len() {
         let mode = i >> 6;
         let mut vlc = i & 0x3F;
         if mode == 0 {
-            *slot = 0;
+            table[i] = 0;
         } else if mode <= 2 {
             let d = UVLC_DECODE_PREFIXES[vlc & 0x7];
             let total_prefix = d & 0x3;
@@ -324,7 +327,7 @@ pub(crate) fn uvlc_table_0() -> Vec<u16> {
             let u0_suffix_length = if mode == 1 { total_suffix } else { 0 };
             let u0 = if mode == 1 { d >> 5 } else { 0 };
             let u1 = if mode == 1 { 0 } else { d >> 5 };
-            *slot = total_prefix
+            table[i] = total_prefix
                 | (total_suffix << 3)
                 | (u0_suffix_length << 7)
                 | (u0 << 10)
@@ -350,7 +353,7 @@ pub(crate) fn uvlc_table_0() -> Vec<u16> {
                     d1 >> 5,
                 )
             };
-            *slot = total_prefix
+            table[i] = total_prefix
                 | (total_suffix << 3)
                 | (u0_suffix_length << 7)
                 | (u0 << 10)
@@ -364,38 +367,46 @@ pub(crate) fn uvlc_table_0() -> Vec<u16> {
             let total_suffix = u0_suffix_length + ((d1 >> 2) & 0x7);
             let u0 = (d0 >> 5) + 2;
             let u1 = (d1 >> 5) + 2;
-            *slot = total_prefix
+            table[i] = total_prefix
                 | (total_suffix << 3)
                 | (u0_suffix_length << 7)
                 | (u0 << 10)
                 | (u1 << 13);
         }
+        i += 1;
     }
     table
 }
 
-pub(crate) fn uvlc_bias() -> Vec<u8> {
-    let mut table = vec![0u8; 320];
-    for (i, slot) in table.iter_mut().enumerate() {
+pub(super) static UVLC_INITIAL: [u16; 320] = uvlc_table_0();
+
+const fn uvlc_bias() -> [u8; 320] {
+    let mut table = [0; 320];
+    let mut i = 0;
+    while i < table.len() {
         let mode = i >> 6;
         let vlc = i & 0x3F;
         if mode == 3 {
             let d0 = UVLC_DECODE_PREFIXES[vlc & 0x7];
-            *slot = if (d0 & 0x3) == 3 { 4 } else { 0 };
+            table[i] = if (d0 & 0x3) == 3 { 4 } else { 0 };
         } else if mode == 4 {
-            *slot = 10;
+            table[i] = 10;
         }
+        i += 1;
     }
     table
 }
 
-pub(crate) fn uvlc_table_1() -> Vec<u16> {
-    let mut table = vec![0u16; 256];
-    for (i, slot) in table.iter_mut().enumerate() {
+pub(super) static UVLC_BIAS: [u8; 320] = uvlc_bias();
+
+const fn uvlc_table_1() -> [u16; 256] {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
         let mode = i >> 6;
         let mut vlc = i & 0x3F;
         if mode == 0 {
-            *slot = 0;
+            table[i] = 0;
         } else if mode <= 2 {
             let d = UVLC_DECODE_PREFIXES[vlc & 0x7];
             let total_prefix = d & 0x3;
@@ -403,7 +414,7 @@ pub(crate) fn uvlc_table_1() -> Vec<u16> {
             let u0_suffix_length = if mode == 1 { total_suffix } else { 0 };
             let u0 = if mode == 1 { d >> 5 } else { 0 };
             let u1 = if mode == 1 { 0 } else { d >> 5 };
-            *slot = total_prefix
+            table[i] = total_prefix
                 | (total_suffix << 3)
                 | (u0_suffix_length << 7)
                 | (u0 << 10)
@@ -417,15 +428,45 @@ pub(crate) fn uvlc_table_1() -> Vec<u16> {
             let total_suffix = u0_suffix_length + ((d1 >> 2) & 0x7);
             let u0 = d0 >> 5;
             let u1 = d1 >> 5;
-            *slot = total_prefix
+            table[i] = total_prefix
                 | (total_suffix << 3)
                 | (u0_suffix_length << 7)
                 | (u0 << 10)
                 | (u1 << 13);
         }
+        i += 1;
     }
     table
 }
+
+pub(super) static UVLC_LATER: [u16; 256] = uvlc_table_1();
+
+pub(super) const UVLC_NEEDS_MORE_BITS: u16 = u16::MAX;
+
+// The low nibble holds the consumed length, followed by two six-bit offsets.
+// Longer codewords and extension fields use the prefix and suffix decoder.
+pub(super) static UVLC_LATER_SHORT: [u16; 1024] = {
+    let mut table = [UVLC_NEEDS_MORE_BITS; 1024];
+    let mut i = 0;
+    while i < table.len() {
+        let word = (i & 0xFF) as u16;
+        let entry = UVLC_LATER[(i >> 8) * 64 + (i & 0x3F)];
+        let prefix_len = entry & 7;
+        let suffix_len = (entry >> 3) & 15;
+        let length = prefix_len + suffix_len;
+        if length <= 8 {
+            let first_len = (entry >> 7) & 7;
+            let suffix = (word >> prefix_len) & ((1 << suffix_len) - 1);
+            let first = ((entry >> 10) & 7) + (suffix & ((1 << first_len) - 1));
+            let second = (entry >> 13) + (suffix >> first_len);
+            if first <= 32 && second <= 32 {
+                table[i] = length | (first << 4) | (second << 10);
+            }
+        }
+        i += 1;
+    }
+    table
+};
 
 #[cfg(test)]
 mod tests {
@@ -433,23 +474,18 @@ mod tests {
 
     #[test]
     fn vlc_decode_tables_pack_known_entries() {
-        let table0 = vlc_decode_table(VLC_TABLE_0_SOURCE);
-        assert_eq!(table0.len(), 1024);
         // Context 0, codeword 0x06, length 4, rho=1, no residual.
-        assert_eq!(table0[0x06], (1 << 4) | 4);
-        let table1 = vlc_decode_table(VLC_TABLE_1_SOURCE);
+        assert_eq!(VLC_INITIAL[0x06], (1 << 4) | 4);
+        assert_eq!(VLC_INITIAL[0x76], VLC_INITIAL[0x06]);
         // Context 0, codeword 0x00, length 3, rho=1, no residual.
-        assert_eq!(table1[0x00], (1 << 4) | 3);
+        assert_eq!(VLC_LATER[0x00], (1 << 4) | 3);
+        assert_eq!(VLC_LATER[0x78], VLC_LATER[0x00]);
     }
 
     #[test]
     fn uvlc_tables_pack_known_entries() {
-        let table0 = uvlc_table_0();
-        assert_eq!(table0.len(), 320);
-        assert_eq!(table0[0x40], 3 | (5 << 3) | (5 << 7) | (5 << 10));
-        let bias = uvlc_bias();
-        assert_eq!(bias.len(), 320);
-        assert_eq!(bias[0xC0], 4);
-        assert_eq!(uvlc_table_1().len(), 256);
+        assert_eq!(UVLC_INITIAL[0x40], 3 | (5 << 3) | (5 << 7) | (5 << 10));
+        assert_eq!(UVLC_BIAS[0xC0], 4);
+        assert_eq!(UVLC_LATER[0x40], UVLC_INITIAL[0x40]);
     }
 }

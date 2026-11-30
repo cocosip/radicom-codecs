@@ -10,6 +10,10 @@ use crate::codestream;
 use crate::geometry::Component;
 use crate::htj2k::codestream as ht_codestream;
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[path = "frame/ht_rgb8.rs"]
+mod ht_rgb8;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Layout {
     pub(crate) width: usize,
@@ -182,11 +186,22 @@ impl Layout {
     /// Reads a native frame into component planes, level shifted for unsigned
     /// samples and converted to RGB when the source is YBR.
     pub(crate) fn read(&self, bytes: &[u8]) -> Result<Vec<Vec<i32>>, String> {
-        if bytes.len() < self.frame_len {
-            return Err("native frame is truncated".into());
+        let bytes = bytes
+            .get(..self.frame_len)
+            .ok_or("native frame is truncated")?;
+        if self.pi == PhotometricInterpretation::Rgb
+            && self.components == 3
+            && self.planar == 0
+            && !self.signed
+            && self.bits_allocated == 8
+            && self.bits_stored == 8
+        {
+            let pixels = bytes.as_chunks::<3>().0;
+            return Ok((0..3)
+                .map(|channel| pixels.iter().map(|p| i32::from(p[channel]) - 128).collect())
+                .collect());
         }
         if self.components == 1 {
-            let bytes = &bytes[..self.frame_len];
             let center = 1i32 << (self.bits_stored - 1);
             let mask = 2 * center - 1;
             let flip = if self.signed { center } else { 0 };
@@ -512,24 +527,64 @@ pub(crate) fn encode_ht(
     ) {
         return Err("native source cannot use YBR_RCT or YBR_ICT".into());
     }
-    let precision = layout.bits_stored;
-    let planes = if layout.pi == PhotometricInterpretation::Rgb
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.mct
+        && layout.pi == PhotometricInterpretation::Rgb
         && layout.components == 3
         && layout.planar == 0
         && !layout.signed
         && layout.bits_allocated == 8
         && layout.bits_stored == 8
+        && crate::wavelet::avx2_available()
     {
         let bytes = raw
             .get(..layout.frame_len)
             .ok_or("native frame is truncated")?;
-        let pixels = bytes.as_chunks::<3>().0;
-        (0..3)
-            .map(|channel| pixels.iter().map(|p| i32::from(p[channel]) - 128).collect())
-            .collect()
-    } else {
-        layout.read(raw)?
-    };
+        // SAFETY: The packed RGB path requires AVX2, as checked above.
+        return unsafe { ht_codestream::encode_rgb8(bytes, layout.width, layout.height, options) };
+    }
+    if layout.components == 1 && layout.bits_allocated == 16 && !options.reversible {
+        let bytes = raw
+            .get(..layout.frame_len)
+            .ok_or("native frame is truncated")?;
+        let area =
+            crate::geometry::checked_area(layout.width as u64, layout.height as u64)? as usize;
+        let pixels = bytes.as_chunks::<2>().0;
+        if pixels.len() != area {
+            return Err("component sample count does not match the image size".into());
+        }
+        let center = 1i32 << (layout.bits_stored - 1);
+        let mask = 2 * center - 1;
+        let flip = if layout.signed { center } else { 0 };
+        let scale = 1.0 / (2 * center) as f32;
+        let convert = |&bytes: &[u8; 2]| {
+            let raw = i32::from(u16::from_le_bytes(bytes));
+            (((raw & mask) ^ flip) - center) as f32 * scale
+        };
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let plane = if crate::wavelet::avx2_available() {
+            // SAFETY: AVX2 availability was checked above.
+            unsafe { normalized_mono16(pixels, center, mask, flip, scale, convert) }
+        } else {
+            pixels.iter().map(convert).collect()
+        };
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let plane = pixels.iter().map(convert).collect();
+        let component = Component::with_coefficients(
+            0,
+            0,
+            0,
+            layout.width as i32,
+            layout.height as i32,
+            options.levels,
+            layout.bits_stored,
+            layout.signed,
+            Vec::new(),
+        );
+        return ht_codestream::encode_irreversible_mono(component, options, plane);
+    }
+    let precision = layout.bits_stored;
+    let planes = layout.read(raw)?;
     let mut components = codestream::build_components(
         planes,
         layout.width as i32,
@@ -539,6 +594,49 @@ pub(crate) fn encode_ht(
         options.levels,
     )?;
     ht_codestream::encode(&mut components, options)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn normalized_mono16(
+    pixels: &[[u8; 2]],
+    center: i32,
+    mask: i32,
+    flip: i32,
+    scale: f32,
+    convert: impl Fn(&[u8; 2]) -> f32,
+) -> Vec<f32> {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let mut out = Vec::<f32>::with_capacity(pixels.len());
+    let (blocks, tail) = pixels.as_chunks::<16>();
+    let output = out.spare_capacity_mut().as_chunks_mut::<16>().0;
+    let center = _mm256_set1_epi32(center);
+    let mask = _mm256_set1_epi32(mask);
+    let flip = _mm256_set1_epi32(flip);
+    let scale = _mm256_set1_ps(scale);
+    for (block, output) in blocks.iter().zip(output) {
+        // SAFETY: The input and output blocks each hold sixteen pixels.
+        let input = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
+        let low = _mm256_castsi256_si128(input);
+        let high = _mm256_extracti128_si256::<1>(input);
+        for (offset, input) in [(0, low), (8, high)] {
+            let values = _mm256_cvtepu16_epi32(input);
+            let centered = _mm256_sub_epi32(
+                _mm256_xor_si256(_mm256_and_si256(values, mask), flip),
+                center,
+            );
+            let floats = _mm256_mul_ps(_mm256_cvtepi32_ps(centered), scale);
+            // SAFETY: The offsets select the two halves of the output block.
+            unsafe { _mm256_storeu_ps(output.as_mut_ptr().add(offset).cast(), floats) };
+        }
+    }
+    // SAFETY: Each complete block was initialized above.
+    unsafe { out.set_len(blocks.len() * 16) };
+    out.extend(tail.iter().map(convert));
+    out
 }
 
 /// Re-centres samples when a codestream carries a wider precision than the
@@ -620,8 +718,140 @@ pub(crate) fn decode_ht(
     expected_progression: Option<u8>,
     source_ybr_full: bool,
 ) -> Result<Vec<u8>, String> {
-    let (components, mct) = ht_codestream::decode_with_mct(data, expected_progression)?;
-    pack_decoded(layout, components, source_ybr_full && !mct)
+    let pixels = layout.width * layout.height;
+    let packed_rgb8 = matches!(layout.pi, PhotometricInterpretation::Rgb)
+        && layout.bits_allocated == 8
+        && layout.bits_stored == 8
+        && layout.components == 3
+        && !layout.signed
+        && layout.planar == 0
+        && !layout.ybr422
+        && pixels >= 8
+        && pixels.checked_mul(3) == Some(layout.frame_len)
+        && crate::wavelet::avx2_available();
+    let packed_mono8 = layout.components == 1
+        && layout.bits_allocated == 8
+        && layout.bits_stored == 8
+        && !layout.signed
+        && crate::wavelet::avx2_available();
+    let planes = ht_codestream::decode_planes(
+        data,
+        expected_progression,
+        (packed_rgb8 || packed_mono8) && !source_ybr_full,
+    )?;
+    let convert_ybr = source_ybr_full && !planes.mct;
+    validate_components(&planes.components, layout)?;
+    if !convert_ybr && !planes.mct {
+        if let [component] = planes.components.as_slice() {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if component.irreversible.is_none() && crate::wavelet::avx2_available() {
+                if planes.deferred_last_53 {
+                    if component.samples.len() != pixels {
+                        return Err("decoded sample count mismatch".into());
+                    }
+                    let mut output = Vec::with_capacity(pixels);
+                    // SAFETY: AVX2 and the complete unsigned 8-bit plane were checked.
+                    unsafe {
+                        ht_rgb8::synthesize_last_53(
+                            [component.samples.as_slice()],
+                            layout.width,
+                            layout.height,
+                            |[row], count| append_mono_bytes(&row[..count], false, &mut output),
+                        );
+                    }
+                    return Ok(output);
+                }
+                // SAFETY: AVX2 is available and the component matches the validated layout.
+                return unsafe { pack_mono_integer(layout, component) };
+            }
+            if let Some(coefficients) = component.irreversible.as_deref() {
+                let pixels = layout.width * layout.height;
+                if coefficients.len() != pixels {
+                    return Err("decoded sample count mismatch".into());
+                }
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                if crate::wavelet::avx2_available() {
+                    // SAFETY: AVX2 was detected, and layout and plane geometry agree.
+                    return Ok(unsafe {
+                        pack_mono_float_avx2(layout, coefficients, component.precision)
+                    });
+                }
+            }
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if packed_rgb8 && !convert_ybr {
+        // SAFETY: AVX2 was detected. Component geometry and precision match the layout.
+        return unsafe { ht_rgb8::pack(&planes, layout.width, layout.height) };
+    }
+    pack_validated(layout, planes.into_samples(), convert_ybr)
+}
+
+/// Convert the unshifted OpenJPH reconstruction directly to native samples.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_mono_float_avx2(layout: &Layout, plane: &[f32], precision: u8) -> Vec<u8> {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let limit = 1 << (layout.bits_stored - 1);
+    let (min, max, shift) = if layout.signed {
+        (-limit, limit - 1, 0)
+    } else {
+        (0, 2 * limit - 1, 1 << (precision - 1))
+    };
+    let scale = (1u32 << precision) as f32;
+    let vector = |group: &[f32; 8]| {
+        // SAFETY: The input contains eight initialized coefficients.
+        let input = unsafe { _mm256_loadu_ps(group.as_ptr()) };
+        let scaled = _mm256_mul_ps(input, _mm256_set1_ps(scale));
+        let clean = _mm256_and_ps(scaled, _mm256_cmp_ps::<_CMP_ORD_Q>(scaled, scaled));
+        let bounded = _mm256_min_ps(
+            _mm256_max_ps(clean, _mm256_set1_ps((min - shift) as f32)),
+            _mm256_set1_ps((max - shift) as f32),
+        );
+        let rounded = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(bounded);
+        let samples = _mm256_add_epi32(_mm256_cvttps_epi32(rounded), _mm256_set1_epi32(shift));
+        let lo = _mm256_castsi256_si128(samples);
+        let hi = _mm256_extracti128_si256::<1>(samples);
+        if layout.signed {
+            _mm_packs_epi32(lo, hi)
+        } else {
+            _mm_packus_epi32(lo, hi)
+        }
+    };
+    let mut bytes = Vec::with_capacity(layout.frame_len);
+    let (groups, tail) = plane.as_chunks::<8>();
+    if layout.bits_allocated == 8 {
+        for group in groups {
+            let words = vector(group);
+            let packed = if layout.signed {
+                _mm_packs_epi16(words, words)
+            } else {
+                _mm_packus_epi16(words, words)
+            };
+            // SAFETY: All lanes are initialized. The low eight hold the samples.
+            let lanes = unsafe { std::mem::transmute::<__m128i, [u8; 16]>(packed) };
+            bytes.extend_from_slice(&lanes[..8]);
+        }
+    } else {
+        for group in groups {
+            let words = vector(group);
+            // SAFETY: Each lane consists of two native little-endian bytes on x86.
+            bytes.extend_from_slice(&unsafe { std::mem::transmute::<__m128i, [u8; 16]>(words) });
+        }
+    }
+    for value in tail {
+        let centered = (value * scale).round_ties_even() as i32;
+        let native = (centered.clamp(min - shift, max - shift) + shift) as u16;
+        if layout.bits_allocated == 8 {
+            bytes.push(native as u8);
+        } else {
+            bytes.extend_from_slice(&native.to_le_bytes());
+        }
+    }
+    bytes
 }
 
 pub(crate) fn decode(
@@ -635,10 +865,18 @@ pub(crate) fn decode(
 
 fn pack_decoded(
     layout: &Layout,
-    mut components: Vec<Component>,
+    components: Vec<Component>,
     convert_ybr: bool,
 ) -> Result<Vec<u8>, String> {
     validate_components(&components, layout)?;
+    pack_validated(layout, components, convert_ybr)
+}
+
+fn pack_validated(
+    layout: &Layout,
+    mut components: Vec<Component>,
+    convert_ybr: bool,
+) -> Result<Vec<u8>, String> {
     align_precision(&mut components, layout)?;
     let mut planes: Vec<Vec<i32>> = components
         .into_iter()
@@ -696,6 +934,143 @@ pub(crate) fn update_decoded_color_metadata(dst: &mut PixelData<'_>, layout: &La
     }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_mono_integer(layout: &Layout, component: &Component) -> Result<Vec<u8>, String> {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let samples = &component.samples;
+    if samples.len() != layout.width * layout.height {
+        return Err("decoded sample count mismatch".into());
+    }
+    if layout.bits_allocated == 8 && layout.bits_stored == 8 && component.precision == 8 {
+        // SAFETY: The caller checked AVX2 and the sample count matches the frame.
+        return Ok(unsafe { pack_mono_bytes(samples, layout.signed) });
+    }
+    let center = 1 << (layout.bits_stored - 1);
+    let shift = if layout.signed {
+        0
+    } else {
+        1 << (component.precision - 1)
+    };
+    let low = if layout.signed { -center } else { -shift };
+    let high = low + 2 * center - 1;
+    let strict = component.precision != layout.bits_stored;
+    let mut invalid = _mm256_setzero_si256();
+    let mut output = Vec::<u8>::with_capacity(layout.frame_len);
+    let (groups, tail) = samples.as_chunks::<16>();
+    let bytes = usize::from(layout.bits_allocated / 8);
+    let lower = _mm256_set1_epi32(low);
+    let upper = _mm256_set1_epi32(high);
+    let shift_vec = _mm256_set1_epi32(shift);
+    for (i, group) in groups.iter().enumerate() {
+        // Each group contains two complete AVX2 loads.
+        let a = unsafe { _mm256_loadu_si256(group.as_ptr().cast()) };
+        let b = unsafe { _mm256_loadu_si256(group.as_ptr().add(8).cast()) };
+        let bounded_a = _mm256_max_epi32(lower, _mm256_min_epi32(upper, a));
+        let bounded_b = _mm256_max_epi32(lower, _mm256_min_epi32(upper, b));
+        if strict {
+            invalid = _mm256_or_si256(
+                invalid,
+                _mm256_or_si256(
+                    _mm256_xor_si256(a, bounded_a),
+                    _mm256_xor_si256(b, bounded_b),
+                ),
+            );
+        }
+        let a = _mm256_add_epi32(bounded_a, shift_vec);
+        let b = _mm256_add_epi32(bounded_b, shift_vec);
+        let lanes = if layout.signed {
+            _mm256_packs_epi32(a, b)
+        } else {
+            _mm256_packus_epi32(a, b)
+        };
+        let words = _mm256_permute4x64_epi64::<0xd8>(lanes);
+        // Each group initializes 16 or 32 bytes inside the output allocation.
+        let dest = unsafe { output.as_mut_ptr().add(i * 16 * bytes) };
+        if bytes == 1 {
+            let a = _mm256_castsi256_si128(words);
+            let b = _mm256_extracti128_si256::<1>(words);
+            let packed = if layout.signed {
+                _mm_packs_epi16(a, b)
+            } else {
+                _mm_packus_epi16(a, b)
+            };
+            unsafe { _mm_storeu_si128(dest.cast(), packed) };
+        } else {
+            unsafe { _mm256_storeu_si256(dest.cast(), words) };
+        }
+    }
+    if _mm256_testz_si256(invalid, invalid) == 0 {
+        return Err("codestream samples do not fit the destination Bits Stored".into());
+    }
+    // All complete groups were initialized by the vector stores.
+    unsafe { output.set_len(groups.len() * 16 * bytes) };
+    for &sample in tail {
+        let bounded = sample.clamp(low, high);
+        if strict && bounded != sample {
+            return Err("codestream samples do not fit the destination Bits Stored".into());
+        }
+        let native = ((bounded + shift) as u16).to_le_bytes();
+        output.extend_from_slice(&native[..bytes]);
+    }
+    Ok(output)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_mono_bytes(samples: &[i32], signed: bool) -> Vec<u8> {
+    let mut output = Vec::with_capacity(samples.len());
+    // SAFETY: AVX2 is required by the caller.
+    unsafe { append_mono_bytes(samples, signed, &mut output) };
+    output
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn append_mono_bytes(samples: &[i32], signed: bool, output: &mut Vec<u8>) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    // Signed saturation clamps centered samples to [-128, 127]. For unsigned
+    // pixels, flipping the sign bit then adds the level shift.
+    let sign = if signed { 0 } else { i8::MIN };
+    let shift = _mm256_set1_epi8(sign);
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    let (groups, tail) = samples.as_chunks::<32>();
+    let start = output.len();
+    output.reserve(samples.len());
+    for (i, group) in groups.iter().enumerate() {
+        // SAFETY: A group supplies four complete loads and initializes 32 output bytes.
+        unsafe {
+            let input = group.as_ptr();
+            let a = _mm256_packs_epi32(
+                _mm256_loadu_si256(input.cast()),
+                _mm256_loadu_si256(input.add(8).cast()),
+            );
+            let b = _mm256_packs_epi32(
+                _mm256_loadu_si256(input.add(16).cast()),
+                _mm256_loadu_si256(input.add(24).cast()),
+            );
+            let bytes = _mm256_packs_epi16(a, b);
+            let ordered = _mm256_permutevar8x32_epi32(bytes, order);
+            _mm256_storeu_si256(
+                output.as_mut_ptr().add(start + i * 32).cast(),
+                _mm256_xor_si256(ordered, shift),
+            );
+        }
+    }
+    // SAFETY: The vector stores initialized every byte in this prefix.
+    unsafe { output.set_len(start + groups.len() * 32) };
+    output.extend(
+        tail.iter()
+            .map(|&v| (v.clamp(-128, 127) as i8 ^ sign) as u8),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +1098,323 @@ mod tests {
         assert_eq!(planes[0][0], -128);
         let bytes = layout.write(&planes).unwrap();
         assert_eq!(bytes, raw);
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn ht_mono_integer_packing_matches_native_samples_and_range_errors() {
+        if !crate::wavelet::avx2_available() {
+            return;
+        }
+        for (allocated, stored, precision) in [(8, 8, 8), (8, 5, 8), (16, 12, 16), (16, 16, 16)] {
+            for signed in [false, true] {
+                for width in [15, 16, 31, 32, 33, 67] {
+                    let layout = Layout {
+                        width,
+                        height: 1,
+                        bits_allocated: allocated,
+                        bits_stored: stored,
+                        signed,
+                        frame_len: width * usize::from(allocated / 8),
+                        ..mono8()
+                    };
+                    let center = 1i32 << (stored - 1);
+                    let low = if signed {
+                        -center
+                    } else {
+                        -(1i32 << (precision - 1))
+                    };
+                    let high = low + 2 * center - 1;
+                    let samples = [low, low + 1, low + center, high - 1, high];
+                    for invalid in [None, Some((0, low - 1)), Some((width - 1, high + 1))] {
+                        let mut component =
+                            Component::new(0, 0, 0, width as i32, 1, 0, precision, signed).unwrap();
+                        component.samples =
+                            (0..width).map(|x| samples[x % samples.len()]).collect();
+                        if let Some((index, sample)) = invalid {
+                            component.samples[index] = sample;
+                        }
+                        // SAFETY: AVX2 is available and the component matches the layout.
+                        let actual = unsafe { pack_mono_integer(&layout, &component) };
+                        let expected = pack_decoded(&layout, vec![component], false);
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn ht_mono_float_packing_matches_native_samples() {
+        if !crate::wavelet::avx2_available() {
+            return;
+        }
+        for (allocated, stored, precision) in [(8, 8, 8), (8, 5, 8), (16, 12, 16), (16, 16, 16)] {
+            for signed in [false, true] {
+                let shift = if signed { 0 } else { 1 << (precision - 1) };
+                let min = if signed { -(1 << (stored - 1)) } else { 0 };
+                let max = min + (1 << stored) - 1;
+                let scale = (1u32 << precision) as f32;
+                let values = [
+                    f32::INFINITY,
+                    -1.5,
+                    -0.5,
+                    0.5,
+                    1.5,
+                    f32::NAN,
+                    f32::NEG_INFINITY,
+                    (min - shift) as f32 - 0.5,
+                    (max - shift) as f32 + 0.5,
+                    (min - shift) as f32 + 1.5,
+                    (max - shift) as f32 - 1.5,
+                ];
+                // Rotate through the scalar tail as well as both halves of a SIMD group.
+                for offset in 0..values.len() {
+                    let plane: Vec<_> = (0..19)
+                        .map(|i| values[(offset + i) % values.len()] / scale)
+                        .collect();
+                    let layout = Layout {
+                        width: plane.len(),
+                        height: 1,
+                        signed,
+                        bits_stored: stored,
+                        bits_allocated: allocated,
+                        frame_len: plane.len() * usize::from(allocated / 8),
+                        ..mono8()
+                    };
+                    let expected: Vec<_> = plane
+                        .iter()
+                        .flat_map(|&v| {
+                            let sample = ((v * scale).round_ties_even() as i32)
+                                .clamp(min - shift, max - shift)
+                                + shift;
+                            (sample as u16)
+                                .to_le_bytes()
+                                .into_iter()
+                                .take(usize::from(allocated / 8))
+                        })
+                        .collect();
+                    // SAFETY: AVX2 is available and the frame size matches the input.
+                    assert_eq!(
+                        unsafe { pack_mono_float_avx2(&layout, &plane, precision) },
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn direct_ht_rgb8_matches_component_packing_for_both_transforms_and_tails() {
+        if !crate::wavelet::avx2_available() {
+            return;
+        }
+        let integer_pixels = [
+            [i32::MIN, 0, 0],
+            [i32::MAX, 0, 0],
+            [-129, -3, 4],
+            [128, 1, -1],
+            [17, -94, 51],
+            [-19, 111, -65],
+            [0, -128, 127],
+            [127, 13, 7],
+        ];
+        let float_samples = [
+            -128.5,
+            -127.5,
+            -2.5,
+            -1.5,
+            -0.5,
+            0.5,
+            1.5,
+            2.5,
+            125.5,
+            126.5,
+            127.5,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for width in [8, 9, 15, 16, 23, 31] {
+            let layout = Layout {
+                width,
+                height: 1,
+                components: 3,
+                frame_len: width * 3,
+                pi: PhotometricInterpretation::Rgb,
+                ..mono8()
+            };
+            for reversible in [true, false] {
+                for mct in [true, false] {
+                    let mut components = Vec::new();
+                    for channel in 0..3 {
+                        let mut c =
+                            Component::new(channel, 0, 0, width as i32, 1, 0, 8, false).unwrap();
+                        if reversible {
+                            c.samples =
+                                (0..width).map(|i| integer_pixels[i % 8][channel]).collect();
+                        } else {
+                            c.irreversible = Some(
+                                (0..width)
+                                    .map(|i| {
+                                        float_samples[(i + 3 * channel) % float_samples.len()]
+                                            / 256.0
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        components.push(c);
+                    }
+                    let planes = ht_codestream::ReconstructedPlanes {
+                        components,
+                        reversible,
+                        mct,
+                        deferred_last_53: false,
+                    };
+                    // SAFETY: Runtime AVX2 support and complete planes were checked above.
+                    let actual = unsafe { ht_rgb8::pack(&planes, width, 1) }.unwrap();
+                    let expected = pack_decoded(&layout, planes.into_samples(), false).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "width={width}, reversible={reversible}, mct={mct}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ht_8_bit_buffered_inverse_preserves_both_vertical_edges() {
+        for (width, height) in [(32, 2), (33, 3), (47, 6), (48, 7)] {
+            for (components, pi, mct) in [
+                (1, PhotometricInterpretation::Monochrome2, false),
+                (3, PhotometricInterpretation::Rgb, false),
+                (3, PhotometricInterpretation::Rgb, true),
+            ] {
+                let layout = Layout {
+                    width,
+                    height,
+                    components,
+                    frame_len: width * height * usize::from(components),
+                    pi,
+                    ..mono8()
+                };
+                let raw: Vec<_> = (0..layout.frame_len)
+                    .map(|i| (71 * i + 13 * (i / width)) as u8)
+                    .collect();
+                for levels in [1, 3] {
+                    let options = ht_codestream::EncodeOptions {
+                        progression: 2,
+                        reversible: true,
+                        levels,
+                        mct,
+                        quality: 0,
+                        insert_tlm: true,
+                    };
+                    let encoded = encode_ht(&layout, &raw, &options).unwrap();
+                    let decoded = decode_ht(&layout, &encoded, Some(2), false).unwrap();
+                    assert_eq!(
+                        decoded, raw,
+                        "{width}x{height}, components={components}, levels={levels}, mct={mct}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ht_rgb8_matches_planar_encoder_and_checks_truncation() {
+        let layout = Layout {
+            width: 11,
+            height: 3,
+            components: 3,
+            frame_len: 99,
+            pi: PhotometricInterpretation::Rgb,
+            ..mono8()
+        };
+        let mut tail_color = vec![128; layout.frame_len];
+        tail_color[98] = 255;
+        for raw in [
+            vec![128; layout.frame_len],
+            tail_color,
+            (0..layout.frame_len).map(|i| (i * 71) as u8).collect(),
+        ] {
+            for reversible in [true, false] {
+                let options = ht_codestream::EncodeOptions {
+                    progression: 2,
+                    reversible,
+                    levels: 2,
+                    mct: true,
+                    quality: 0,
+                    insert_tlm: true,
+                };
+                let mut components = codestream::build_components(
+                    layout.read(&raw).unwrap(),
+                    11,
+                    3,
+                    8,
+                    false,
+                    options.levels,
+                )
+                .unwrap();
+                let expected = ht_codestream::encode(&mut components, &options).unwrap();
+                assert_eq!(encode_ht(&layout, &raw, &options).unwrap(), expected);
+                assert!(encode_ht(&layout, &raw[..98], &options).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn ht_mono16_irreversible_input_matches_planar_encoder() {
+        let options = ht_codestream::EncodeOptions {
+            progression: 2,
+            reversible: false,
+            levels: 2,
+            mct: false,
+            quality: 0,
+            insert_tlm: true,
+        };
+        for bits in [1, 12, 14, 16] {
+            for signed in [false, true] {
+                let layout = Layout::values(
+                    19,
+                    7,
+                    16,
+                    bits,
+                    1,
+                    0,
+                    u16::from(signed),
+                    Some(PhotometricInterpretation::Monochrome2),
+                )
+                .unwrap();
+                let raw: Vec<_> = (0..133u16)
+                    .flat_map(|i| {
+                        let value = match i % 7 {
+                            0 => 0,
+                            1 => u16::MAX,
+                            2 => 1 << (bits - 1),
+                            3 => (1 << (bits - 1)) - 1,
+                            _ => i.wrapping_mul(37401),
+                        };
+                        value.to_le_bytes()
+                    })
+                    .collect();
+                let mut components = codestream::build_components(
+                    layout.read(&raw).unwrap(),
+                    19,
+                    7,
+                    bits as u8,
+                    signed,
+                    options.levels,
+                )
+                .unwrap();
+                let expected = ht_codestream::encode(&mut components, &options).unwrap();
+                assert_eq!(encode_ht(&layout, &raw, &options).unwrap(), expected);
+                assert!(encode_ht(&layout, &raw[..raw.len() - 1], &options).is_err());
+            }
+        }
     }
 
     #[test]
@@ -902,6 +1594,50 @@ mod tests {
         for (index, value) in values.iter().enumerate() {
             let stored = i16::from_le_bytes([bytes[index * 2], bytes[index * 2 + 1]]);
             assert_eq!(i32::from(stored), *value, "sample {index}");
+        }
+    }
+
+    #[test]
+    fn lossless_ht_rgb_reconstructs_the_last_wavelet_rows_and_pixel_tails() {
+        for (width, height) in [(32, 2), (33, 3), (35, 6), (37, 7), (39, 65)] {
+            let layout = Layout {
+                width,
+                height,
+                components: 3,
+                frame_len: width * height * 3,
+                pi: PhotometricInterpretation::Rgb,
+                ..mono8()
+            };
+            let pixels: Vec<_> = (0..layout.frame_len)
+                .map(|i| (i * 137 + i / 3 * 19 + i / width * 11) as u8)
+                .collect();
+            for mct in [false, true] {
+                for levels in [0, 1, 3] {
+                    let mut components = crate::codestream::build_components(
+                        layout.read(&pixels).unwrap(),
+                        width as i32,
+                        height as i32,
+                        8,
+                        false,
+                        levels,
+                    )
+                    .unwrap();
+                    let options = ht_codestream::EncodeOptions {
+                        progression: 2,
+                        reversible: true,
+                        levels,
+                        mct,
+                        quality: 0,
+                        insert_tlm: true,
+                    };
+                    let stream = ht_codestream::encode(&mut components, &options).unwrap();
+                    let bytes = decode_ht(&layout, &stream, Some(2), false).unwrap();
+                    assert_eq!(
+                        bytes, pixels,
+                        "{width}x{height}, levels={levels}, mct={mct}"
+                    );
+                }
+            }
         }
     }
 

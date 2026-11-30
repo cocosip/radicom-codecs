@@ -5,6 +5,7 @@ use super::*;
 use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+use std::sync::OnceLock;
 
 #[target_feature(enable = "avx2")]
 fn columns(row: &[i32; 16]) -> [__m256i; 2] {
@@ -43,15 +44,24 @@ fn previous(v: __m256i, carry: i32) -> __m256i {
     )
 }
 
-fn gather_table(first: bool) -> &'static [i32] {
-    static INITIAL: OnceLock<Vec<i32>> = OnceLock::new();
-    static OTHER: OnceLock<Vec<i32>> = OnceLock::new();
-    let (storage, table) = if first {
-        (&INITIAL, vlc_encode0())
+const fn widen_table(table: &[u16; 2048]) -> [i32; 2048] {
+    let mut wide = [0; 2048];
+    let mut i = 0;
+    while i < wide.len() {
+        wide[i] = table[i] as i32;
+        i += 1;
+    }
+    wide
+}
+
+fn gather_table(first: bool) -> &'static [i32; 2048] {
+    static INITIAL: [i32; 2048] = widen_table(&ENC_VLC_INITIAL);
+    static LATER: [i32; 2048] = widen_table(&ENC_VLC_LATER);
+    if first {
+        &INITIAL
     } else {
-        (&OTHER, vlc_encode1())
-    };
-    storage.get_or_init(|| table.iter().map(|&v| i32::from(v)).collect())
+        &LATER
+    }
 }
 
 // A positive cleanup bit plane leaves at most 31 magnitude bits, so both
@@ -75,6 +85,72 @@ fn pair_codes(initial: bool) -> &'static [u32; 1024] {
 }
 
 #[target_feature(enable = "avx2")]
+fn encode_empty_contexts(
+    ctx: __m256i,
+    valid: usize,
+    table: &[i32],
+    mel: &mut MelWriter,
+    vlc: &mut ReverseVlcWriter,
+) {
+    let nonzero = _mm256_cmpgt_epi32(ctx, _mm256_setzero_si256());
+    let mut live = _mm256_movemask_ps(_mm256_castsi256_ps(nonzero)) as u32 & ((1 << valid) - 1);
+    mel.encode_zeros(valid as u32 - live.count_ones());
+    if live == 0 {
+        return;
+    }
+    let contexts = lanes(ctx);
+    let (mut bits, mut length) = (0u32, 0u32);
+    while live != 0 {
+        let lane = live.trailing_zeros() as usize;
+        live &= live - 1;
+        let tuple = table[(contexts[lane] << 8) as usize] as u32;
+        bits |= (tuple >> 8) << length;
+        length += (tuple >> 4) & 7;
+        // Leave room for the next VLC, which can occupy up to seven bits.
+        if length > 25 {
+            vlc.encode(bits, length);
+            (bits, length) = (0, 0);
+        }
+    }
+    if length != 0 {
+        vlc.encode(bits, length);
+    }
+}
+
+#[target_feature(enable = "avx2")]
+fn encode_short_pairs(
+    ms: &mut MagSgnWriter,
+    packed: [__m256i; 2],
+    lengths: [__m256i; 2],
+    valid: usize,
+) -> bool {
+    let quad_lengths = _mm256_add_epi32(lengths[0], lengths[1]);
+    let wide = _mm256_cmpgt_epi32(quad_lengths, _mm256_set1_epi32(32));
+    if _mm256_movemask_ps(_mm256_castsi256_ps(wide)) != 0 {
+        return false;
+    }
+
+    // Each 64-bit lane holds two consecutive quads in codestream order.
+    let joined = _mm256_or_si256(packed[0], _mm256_sllv_epi32(packed[1], lengths[0]));
+    let low_mask = _mm256_set1_epi64x(0xffff_ffff);
+    let low_width = _mm256_and_si256(quad_lengths, low_mask);
+    let pair_lengths = _mm256_add_epi64(low_width, _mm256_srli_epi64::<32>(quad_lengths));
+    let pair_words = _mm256_or_si256(
+        _mm256_and_si256(joined, low_mask),
+        _mm256_sllv_epi64(_mm256_srli_epi64::<32>(joined), low_width),
+    );
+    // SAFETY: Both registers contain four 64-bit lanes.
+    let lengths = unsafe { std::mem::transmute::<__m256i, [u64; 4]>(pair_lengths) };
+    let words = unsafe { std::mem::transmute::<__m256i, [u64; 4]>(pair_words) };
+    for (word, length) in words.into_iter().zip(lengths).take(valid.div_ceil(2)) {
+        if length != 0 {
+            ms.encode_pair(word, length as u32);
+        }
+    }
+    true
+}
+
+#[target_feature(enable = "avx2")]
 pub(super) unsafe fn encode_rows(
     coefficients: &[i32],
     width: usize,
@@ -83,16 +159,55 @@ pub(super) unsafe fn encode_rows(
     vlc: &mut ReverseVlcWriter,
     ms: &mut MagSgnWriter,
 ) {
+    // The input is already a tightly packed sign-magnitude block.
+    unsafe {
+        encode_block_rows::<false>(
+            coefficients,
+            width,
+            coefficients.len() / width,
+            width,
+            0,
+            bit_plane,
+            mel,
+            vlc,
+            ms,
+        )
+    };
+}
+
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn encode_block_rows<const REVERSIBLE: bool>(
+    coefficients: &[i32],
+    width: usize,
+    height: usize,
+    stride: usize,
+    align: u32,
+    bit_plane: i32,
+    mel: &mut MelWriter,
+    vlc: &mut ReverseVlcWriter,
+    ms: &mut MagSgnWriter,
+) -> bool {
     let zero = _mm256_setzero_si256();
     let one = _mm256_set1_epi32(1);
     let shift = _mm_cvtsi32_si128(bit_plane);
+    let significant_mask = _mm256_set1_epi32(i32::MAX & (-1i32 << bit_plane));
     // At each quad boundary keep the larger of its two neighboring bottom exponents.
     let padded_quads = width.div_ceil(16) * 8;
     let mut north = vec![0i32; padded_quads + 1];
-    for (y, stripe) in coefficients.chunks(2 * width).enumerate() {
+    let mut any = zero;
+    let align = _mm_cvtsi32_si128(align as i32);
+    let sign = _mm256_set1_epi32(i32::MIN);
+    for y in 0..height.div_ceil(2) {
         let table = gather_table(y == 0);
         let uvlc = pair_codes(y == 0);
-        let (top, bottom) = stripe.split_at(width);
+        let row = 2 * y;
+        let top = &coefficients[row * stride..][..width];
+        let bottom = if row + 1 < height {
+            &coefficients[(row + 1) * stride..][..width]
+        } else {
+            &[]
+        };
         let mut left_rho = 0;
         let mut left_exp = 0;
         for (group, t) in top.chunks(16).enumerate() {
@@ -103,6 +218,51 @@ pub(super) unsafe fn encode_rows(
                     .get(group * 16..group * 16 + t.len())
                     .unwrap_or_default(),
             );
+            let [t0, b0, t1, b1] = if REVERSIBLE {
+                [t0, b0, t1, b1].map(|value| {
+                    any = _mm256_or_si256(any, value);
+                    _mm256_or_si256(
+                        _mm256_sll_epi32(_mm256_abs_epi32(value), align),
+                        _mm256_and_si256(value, sign),
+                    )
+                })
+            } else {
+                [t0, b0, t1, b1]
+            };
+            let base = group * 8;
+            let samples = _mm256_or_si256(_mm256_or_si256(t0, t1), _mm256_or_si256(b0, b1));
+            if _mm256_testz_si256(samples, significant_mask) != 0 {
+                // A group below the coded bit-plane has no UVLC or MagSgn bits.
+                // Its neighbors still determine which quads emit MEL or VLC.
+                let boundary = &mut north[base..=base + 8];
+                let ctx = if y == 0 {
+                    _mm256_insert_epi32::<0>(zero, (left_rho >> 1) | (left_rho & 1))
+                } else {
+                    // SAFETY: These two overlapping loads fit the nine boundary entries.
+                    let (a, b) = unsafe {
+                        (
+                            _mm256_loadu_si256(boundary.as_ptr().cast()),
+                            _mm256_loadu_si256(boundary.as_ptr().add(1).cast()),
+                        )
+                    };
+                    let above = _mm256_and_si256(_mm256_cmpgt_epi32(a, zero), one);
+                    let right = _mm256_and_si256(_mm256_cmpgt_epi32(b, zero), _mm256_set1_epi32(4));
+                    let left = _mm256_insert_epi32::<0>(zero, if left_rho > 3 { 2 } else { 0 });
+                    _mm256_or_si256(_mm256_or_si256(above, right), left)
+                };
+                encode_empty_contexts(ctx, valid, table, mel, vlc);
+                // Only the preceding group's last bottom sample can affect the new boundary.
+                // SAFETY: The boundary slice holds nine entries.
+                unsafe {
+                    _mm256_storeu_si256(
+                        boundary.as_mut_ptr().cast(),
+                        _mm256_insert_epi32::<0>(zero, left_exp),
+                    )
+                };
+                left_rho = 0;
+                left_exp = 0;
+                continue;
+            }
             let mut exponents = [zero; 4];
             let mut codes = [zero; 4];
             let mut rho = zero;
@@ -133,7 +293,6 @@ pub(super) unsafe fn encode_rows(
             }
             let left = previous(rho, left_rho);
             left_rho = _mm256_extract_epi32::<7>(rho);
-            let base = group * 8;
             let (ctx, kappa) = if y == 0 {
                 (
                     _mm256_or_si256(_mm256_srli_epi32::<1>(left), _mm256_and_si256(left, one)),
@@ -210,25 +369,17 @@ pub(super) unsafe fn encode_rows(
                     _mm256_or_si256(packed[i / 2], _mm256_sllv_epi32(field, lengths[i / 2]));
                 lengths[i / 2] = _mm256_add_epi32(lengths[i / 2], bits);
             }
-            let overwide = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(
-                _mm256_max_epi32(lengths[0], lengths[1]),
-                _mm256_set1_epi32(32),
-            )));
-            let words = [lanes(packed[0]), lanes(packed[1])];
-            let lens = [lanes(lengths[0]), lanes(lengths[1])];
-            let uq = lanes(_mm256_sub_epi32(u, kappa));
-            let tuples = lanes(tuples);
-            let mel_events = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(ctx, zero)));
-            let significant =
-                _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(rho, zero)));
-            for i in (0..valid).step_by(2) {
-                for j in i..(i + 2).min(valid) {
-                    if mel_events & (1 << j) != 0 {
-                        mel.encode(significant & (1 << j) != 0);
-                    }
+            if !encode_short_pairs(ms, packed, lengths, valid) {
+                let overwide = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(
+                    _mm256_max_epi32(lengths[0], lengths[1]),
+                    _mm256_set1_epi32(32),
+                )));
+                let words = [lanes(packed[0]), lanes(packed[1])];
+                let lens = [lanes(lengths[0]), lanes(lengths[1])];
+                for j in 0..valid {
                     if overwide & (1 << j) != 0 {
-                        for k in 0..4 {
-                            ms.encode(lanes(fields[k])[j], lanes(widths[k])[j]);
+                        for (field, width) in fields.into_iter().zip(widths) {
+                            ms.encode(lanes(field)[j], lanes(width)[j]);
                         }
                     } else if lens[0][j] + lens[1][j] <= 32 {
                         ms.encode(
@@ -238,6 +389,18 @@ pub(super) unsafe fn encode_rows(
                     } else {
                         ms.encode(words[0][j], lens[0][j]);
                         ms.encode(words[1][j], lens[1][j]);
+                    }
+                }
+            }
+            let uq = lanes(_mm256_sub_epi32(u, kappa));
+            let tuples = lanes(tuples);
+            let mel_events = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(ctx, zero)));
+            let significant =
+                _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(rho, zero)));
+            for i in (0..valid).step_by(2) {
+                for j in i..(i + 2).min(valid) {
+                    if mel_events & (1 << j) != 0 {
+                        mel.encode(significant & (1 << j) != 0);
                     }
                 }
                 let (u0, u1) = (uq[i], uq[i + 1]);
@@ -256,4 +419,6 @@ pub(super) unsafe fn encode_rows(
         }
         north[padded_quads] = left_exp;
     }
+
+    _mm256_testz_si256(any, any) == 0
 }

@@ -21,6 +21,14 @@ use super::quant::{
 
 const CODE_BLOCK: i32 = 64;
 const GUARD_BITS: u8 = 1;
+const ICT_R: f32 = 0.299;
+const ICT_G: f32 = 0.587;
+const ICT_B: f32 = 0.114;
+const ICT_CB: f32 = (0.5f64 / (1.0 - ICT_B as f64)) as f32;
+const ICT_CR: f32 = (0.5f64 / (1.0 - ICT_R as f64)) as f32;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod rgb8;
 
 /// Encoder settings shared by the codestream and DICOM frame layers.
 pub(crate) struct EncodeOptions {
@@ -59,38 +67,15 @@ pub(crate) fn encode(
         return Err("no components to encode".into());
     }
     options.validate()?;
-    let levels = options.levels;
-    let reversible = options.reversible;
-    let progression = options.progression;
-    let precision = components[0].precision;
-    // T.800 Table A.15: MCT is a flag; the wavelet transform selects RCT (5/3)
-    // or ICT (9/7).
-    let mct = u8::from(options.mct && components.len() >= 3);
-    if reversible && mct != 0 {
-        forward_rct(components);
-    }
-    for component in components.iter_mut() {
-        if component.levels != levels {
-            return Err("components disagree on the decomposition level count".into());
+    let mct = options.mct && components.len() >= 3;
+    let planes = if options.reversible {
+        if mct {
+            forward_rct(components);
         }
-        component.build_code_blocks(CODE_BLOCK, CODE_BLOCK, None)?;
-        if reversible {
-            wavelet::forward_53(
-                &mut component.coefficients,
-                component.width as usize,
-                component.height as usize,
-                levels as u8,
-                0,
-                0,
-                wavelet::avx2_available(),
-            )?;
-        }
-    }
-    let mut irreversible_planes: Vec<Vec<f32>> = Vec::new();
-    if !reversible {
-        // OpenJPH normalises the integer samples to [0.5, 0.5) with a single
-        // float multiply (`mul = (float)(1.0 / (double)(1 << bit_depth))`) and
-        // then runs the whole irreversible path in single precision.
+        Vec::new()
+    } else {
+        let precision = components[0].precision;
+        // OpenJPH normalises the signed samples to [-0.5, 0.5) in single precision.
         let mul = (1.0f64 / (1u64 << precision) as f64) as f32;
         let mut planes: Vec<Vec<f32>> = components
             .iter_mut()
@@ -101,19 +86,104 @@ pub(crate) fn encode(
                     .collect()
             })
             .collect();
-        if mct != 0 {
+        if mct {
             forward_ict_f32(&mut planes);
         }
-        for (component, plane) in components.iter().zip(planes.iter_mut()) {
+        planes
+    };
+    encode_planes(components, options, planes, &[])
+}
+
+/// Encodes interleaved unsigned RGB8 with MCT. Dispatch must first detect AVX2.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub(crate) fn encode_rgb8(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+    options: &EncodeOptions,
+) -> Result<Vec<u8>, String> {
+    options.validate()?;
+    let area = crate::geometry::checked_total(width as u64, height as u64, 3)? as usize;
+    let (pixels, tail) = bytes.as_chunks::<3>();
+    if area == 0 || pixels.len() != area || !tail.is_empty() {
+        return Err("component sample count does not match the image size".into());
+    }
+    debug_assert!(options.mct);
+    let component = |index, coefficients| {
+        Component::with_coefficients(
+            index,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            options.levels,
+            8,
+            false,
+            coefficients,
+        )
+    };
+    if options.reversible {
+        let (planes, empty) = rgb8::reversible(pixels);
+        let mut components: Vec<_> = planes
+            .into_iter()
+            .enumerate()
+            .map(|(index, plane)| component(index, plane))
+            .collect();
+        encode_planes(&mut components, options, Vec::new(), &empty)
+    } else {
+        let (planes, empty) = rgb8::irreversible(pixels);
+        let mut components: Vec<_> = (0..3).map(|index| component(index, Vec::new())).collect();
+        encode_planes(&mut components, options, planes.into(), &empty)
+    }
+}
+
+pub(crate) fn encode_irreversible_mono(
+    component: Component,
+    options: &EncodeOptions,
+    plane: Vec<f32>,
+) -> Result<Vec<u8>, String> {
+    debug_assert!(!options.reversible);
+    options.validate()?;
+    encode_planes(&mut [component], options, vec![plane], &[])
+}
+
+fn encode_planes(
+    components: &mut [Component],
+    options: &EncodeOptions,
+    mut irreversible_planes: Vec<Vec<f32>>,
+    empty: &[bool],
+) -> Result<Vec<u8>, String> {
+    let levels = options.levels;
+    let reversible = options.reversible;
+    let progression = options.progression;
+    let precision = components[0].precision;
+    let mct = u8::from(options.mct && components.len() >= 3);
+    let is_empty = |index| empty.get(index) == Some(&true);
+    for (index, component) in components.iter_mut().enumerate() {
+        if component.levels != levels {
+            return Err("components disagree on the decomposition level count".into());
+        }
+        component.build_code_blocks(CODE_BLOCK, CODE_BLOCK, None)?;
+        if is_empty(index) {
+            continue;
+        }
+        if reversible {
+            let layout = wavelet::HtWaveletLayout::new(
+                component.width as usize,
+                component.height as usize,
+                levels as u8,
+            );
+            layout.forward_53(&mut component.coefficients)?;
+        } else {
             wavelet::forward_97_openjph(
-                plane,
+                &mut irreversible_planes[index],
                 component.width as usize,
                 component.height as usize,
                 levels as u8,
                 wavelet::avx2_available(),
             )?;
         }
-        irreversible_planes = planes;
     }
 
     let (steps, encoded_steps, quant_style, guard_bits) = if reversible {
@@ -155,9 +225,21 @@ pub(crate) fn encode(
         let mut tile_data = Vec::new();
         for (component_index, component) in components.iter_mut().enumerate() {
             let precincts = component.precincts_including_empty(resolution);
+            let plane_width = component.width as usize;
             for precinct in precincts {
-                let plane_width = component.width as usize;
+                if is_empty(component_index) {
+                    let bands = component
+                        .bands_mut(resolution, precinct)
+                        .ok_or_else(|| "missing precinct geometry".to_string())?;
+                    encode_ht_packet(bands, &mut tile_data);
+                    continue;
+                }
                 if reversible {
+                    let layout = wavelet::HtWaveletLayout::new(
+                        plane_width,
+                        component.height as usize,
+                        levels as u8,
+                    );
                     let plane = std::mem::take(&mut component.coefficients);
                     let bands = component
                         .bands_mut(resolution, precinct)
@@ -169,15 +251,9 @@ pub(crate) fn encode(
                         let k_max = subband_bits.max(1);
                         let missing = (k_max - 1).max(0) as u32;
                         let shift = (31 - k_max).clamp(0, 30) as u32;
+                        let rows = layout.band_rows(resolution as u8, band.orientation);
                         for block in band.code_blocks.iter_mut() {
-                            encode_block(
-                                block,
-                                &plane,
-                                plane_width,
-                                missing,
-                                shift,
-                                &mut coefficients,
-                            )?;
+                            encode_block(block, &plane, &rows, missing, shift, &mut coefficients)?;
                         }
                     }
                     encode_ht_packet(bands, &mut tile_data);
@@ -305,6 +381,48 @@ fn write_tile_part_lengths(out: &mut Vec<u8>, lengths: &[u32]) {
     }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn below_coding_plane(
+    plane: &[f32],
+    stride: usize,
+    width: usize,
+    height: usize,
+    delta_inv: f32,
+    missing: u32,
+) -> bool {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    // A strictly smaller scaled magnitude rounds below the first coded bit,
+    // regardless of whether a half-way tie at the boundary rounds up or down.
+    let threshold = (1u32 << (30 - missing)) as f32 - 0.5;
+    let sign = _mm256_set1_epi32(i32::MIN);
+    for y in 0..height {
+        let row = &plane[y * stride..][..width];
+        let (groups, tail) = row.as_chunks::<8>();
+        let mut max = _mm256_setzero_si256();
+        for g in groups {
+            // SAFETY: Each group holds exactly eight floats.
+            let v = unsafe { _mm256_loadu_ps(g.as_ptr()) };
+            // Nonnegative IEEE float words sort in integer order. NaN remains
+            // above infinity and makes the final ordered comparison fail.
+            max = _mm256_max_epi32(max, _mm256_andnot_si256(sign, _mm256_castps_si256(v)));
+        }
+        let scaled = _mm256_mul_ps(_mm256_castsi256_ps(max), _mm256_set1_ps(delta_inv));
+        if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(
+            scaled,
+            _mm256_set1_ps(threshold),
+        )) != 255
+            || !tail.iter().all(|&v| v.abs() * delta_inv < threshold)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn encode_block_irreversible(
     block: &mut CodeBlock,
     plane: &[f32],
@@ -320,6 +438,23 @@ fn encode_block_irreversible(
     block.data.clear();
     if width == 0 || height == 0 {
         return Ok(());
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if width >= 16 && missing <= 30 && wavelet::avx2_available() {
+        let start = block.y0 as usize * plane_width + block.x0 as usize;
+        // SAFETY: The caller detected AVX2. The code block lies within the plane.
+        if unsafe {
+            below_coding_plane(
+                &plane[start..],
+                plane_width,
+                width,
+                height,
+                delta_inv,
+                missing,
+            )
+        } {
+            return Ok(());
+        }
     }
     coefficients.resize(width * height, 0);
     for (y, row) in coefficients.chunks_exact_mut(width).enumerate() {
@@ -347,7 +482,7 @@ fn irreversible_block_is_empty(coefficients: &[i32], missing: u32) -> bool {
 fn encode_block(
     block: &mut CodeBlock,
     plane: &[i32],
-    plane_width: usize,
+    rows: &wavelet::HtBandRows,
     missing: u32,
     shift: u32,
     coefficients: &mut Vec<i32>,
@@ -360,10 +495,28 @@ fn encode_block(
     if width == 0 || height == 0 {
         return Ok(());
     }
+    let (start, stride) = rows.block(block.x0 as usize, block.y0 as usize);
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if width >= 16 && missing < 30 && wavelet::avx2_available() {
+        if let Some(data) = super::cleanup::encode_reversible_plane(
+            &plane[start..],
+            width,
+            height,
+            stride,
+            shift,
+            missing,
+        )? {
+            block.data = data;
+            block.total_passes = 1;
+            block.zero_bitplanes = missing.min(255) as u8;
+        }
+        return Ok(());
+    }
     coefficients.resize(width * height, 0);
     let mut any = false;
     for (y, row) in coefficients.chunks_exact_mut(width).enumerate() {
-        let start = (block.y0 as usize + y) * plane_width + block.x0 as usize;
+        let start = start + y * stride;
         for (&value, out) in plane[start..start + width].iter().zip(row) {
             any |= value != 0;
             let magnitude = value.unsigned_abs() << shift;
@@ -379,19 +532,27 @@ fn encode_block(
     Ok(())
 }
 
-/// Decodes one reversible HTJ2K codestream into integer component samples.
+/// Decodes one HTJ2K codestream into integer component samples.
 #[cfg(test)]
 pub(crate) fn decode(
     data: &[u8],
     expected_progression: Option<u8>,
 ) -> Result<Vec<Component>, String> {
-    decode_with_mct(data, expected_progression).map(|(components, _)| components)
+    Ok(decode_planes(data, expected_progression, false)?.into_samples())
 }
 
-pub(crate) fn decode_with_mct(
+pub(crate) struct ReconstructedPlanes {
+    pub(crate) components: Vec<Component>,
+    pub(crate) mct: bool,
+    pub(crate) reversible: bool,
+    pub(crate) deferred_last_53: bool,
+}
+
+pub(crate) fn decode_planes(
     data: &[u8],
     expected_progression: Option<u8>,
-) -> Result<(Vec<Component>, bool), String> {
+    defer_packed8: bool,
+) -> Result<ReconstructedPlanes, String> {
     let (header, mut offset) = MainHeader::parse(data)?;
     if header.cod.style.style & 0x40 == 0 {
         return Err("codestream is not HTJ2K (COD style 0x40 is missing)".into());
@@ -469,7 +630,7 @@ pub(crate) fn decode_with_mct(
     if header.siz.xtsiz < header.siz.xsiz || header.siz.ytsiz < header.siz.ysiz {
         return Err("multi-tile HTJ2K codestreams are not supported".into());
     }
-    crate::geometry::checked_total(width, height, header.siz.comps.len())?;
+    let area = crate::geometry::checked_total(width, height, header.siz.comps.len())? as usize;
     let levels = i32::from(header.cod.style.decompositions);
     let (code_block_width, code_block_height) = header.cod.style.code_block_size()?;
     let mut components = Vec::with_capacity(header.siz.comps.len());
@@ -477,7 +638,7 @@ pub(crate) fn decode_with_mct(
         if comp.xrsiz != 1 || comp.yrsiz != 1 {
             return Err("subsampled HTJ2K components are not supported".into());
         }
-        let mut component = Component::new(
+        let mut component = Component::with_coefficients(
             index,
             0,
             0,
@@ -486,7 +647,12 @@ pub(crate) fn decode_with_mct(
             levels,
             comp.precision(),
             comp.signed(),
-        )?;
+            if reversible {
+                vec![0; area]
+            } else {
+                Vec::new()
+            },
+        );
         component.build_code_blocks(code_block_width as i32, code_block_height as i32, None)?;
         components.push(component);
     }
@@ -551,6 +717,7 @@ pub(crate) fn decode_with_mct(
         return Err("codestream has no tile-part".into());
     }
 
+    let synthesis = wavelet::HtWaveletLayout::new(width as usize, height as usize, levels as u8);
     let mut packet_offset = 0usize;
     let mut cleanup = CleanupDecoder::default();
     for resolution in 0..=levels {
@@ -564,7 +731,6 @@ pub(crate) fn decode_with_mct(
                 packet_offset += consumed;
                 let mut decoded = decoded.into_iter().peekable();
 
-                let plane_width = component.width as usize;
                 let quant = header.quantization(component.index);
                 if reversible {
                     let mut plane = std::mem::take(&mut component.coefficients);
@@ -577,6 +743,7 @@ pub(crate) fn decode_with_mct(
                         let encoded = (u16::from(step.exponent) << 11) | (step.mantissa & 0x07FF);
                         let subband_bits = bit_plane_depth(encoded, quant.guard_bits).max(1);
                         let shift = (31 - subband_bits).clamp(0, 30) as u32;
+                        let rows = synthesis.band_rows(resolution as u8, band.orientation);
                         for block in &band.code_blocks {
                             let item = match decoded.next_if(|item| item.index == block.index) {
                                 Some(item) => item,
@@ -587,6 +754,24 @@ pub(crate) fn decode_with_mct(
                             if width == 0 || height == 0 {
                                 continue;
                             }
+                            let (start, stride) = rows.block(block.x0 as usize, block.y0 as usize);
+                            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                            {
+                                let output = super::cleanup::BlockOutput::Shifted(
+                                    &mut plane[start..],
+                                    shift,
+                                );
+                                if cleanup.decode_into(
+                                    item.data,
+                                    width,
+                                    height,
+                                    u32::from(item.zero_bitplanes),
+                                    output,
+                                    stride,
+                                )? {
+                                    continue;
+                                }
+                            }
                             let sign_magnitude = cleanup.decode(
                                 item.data,
                                 width,
@@ -594,8 +779,7 @@ pub(crate) fn decode_with_mct(
                                 u32::from(item.zero_bitplanes),
                             )?;
                             for (y, row) in sign_magnitude.chunks_exact(width).enumerate() {
-                                let start =
-                                    (block.y0 as usize + y) * plane_width + block.x0 as usize;
+                                let start = start + y * stride;
                                 for (out, &bits) in plane[start..start + width].iter_mut().zip(row)
                                 {
                                     let value = (bits & i32::MAX) >> shift;
@@ -618,6 +802,7 @@ pub(crate) fn decode_with_mct(
                         let encoded = (u16::from(step.exponent) << 11) | (step.mantissa & 0x07FF);
                         let k_max = kmax(encoded, quant.guard_bits).max(1);
                         let delta = decode_delta(encoded, band.orientation, k_max);
+                        let rows = synthesis.band_rows(resolution as u8, band.orientation);
                         for block in &band.code_blocks {
                             let item = match decoded.next_if(|item| item.index == block.index) {
                                 Some(item) => item,
@@ -628,6 +813,24 @@ pub(crate) fn decode_with_mct(
                             if width == 0 || height == 0 {
                                 continue;
                             }
+                            let (start, stride) = rows.block(block.x0 as usize, block.y0 as usize);
+                            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                            {
+                                let output = super::cleanup::BlockOutput::Dequantized(
+                                    &mut plane[start..],
+                                    delta,
+                                );
+                                if cleanup.decode_into(
+                                    item.data,
+                                    width,
+                                    height,
+                                    u32::from(item.zero_bitplanes),
+                                    output,
+                                    stride,
+                                )? {
+                                    continue;
+                                }
+                            }
                             let sign_magnitude = cleanup.decode(
                                 item.data,
                                 width,
@@ -635,8 +838,7 @@ pub(crate) fn decode_with_mct(
                                 u32::from(item.zero_bitplanes),
                             )?;
                             for (y, row) in sign_magnitude.chunks_exact(width).enumerate() {
-                                let start =
-                                    (block.y0 as usize + y) * plane_width + block.x0 as usize;
+                                let start = start + y * stride;
                                 for (out, &bits) in plane[start..start + width].iter_mut().zip(row)
                                 {
                                     let value = (bits & 0x7FFF_FFFF) as f32 * delta;
@@ -654,46 +856,50 @@ pub(crate) fn decode_with_mct(
         return Err("HTJ2K tile data has trailing bytes".into());
     }
 
+    let deferred_last_53 = defer_packed8
+        && reversible
+        && synthesis.can_defer_last_53()
+        && matches!(components.len(), 1 | 3)
+        && components.iter().all(|c| c.precision == 8 && !c.signed);
     for component in components.iter_mut() {
         if reversible {
-            wavelet::inverse_53(
-                &mut component.coefficients,
-                component.width as usize,
-                component.height as usize,
-                levels as u8,
-                0,
-                0,
-                wavelet::avx2_available(),
-            )?;
+            synthesis.inverse_53(&mut component.coefficients, deferred_last_53)?;
             component.samples = std::mem::take(&mut component.coefficients);
         } else {
             let plane = component
                 .irreversible
                 .as_mut()
                 .ok_or_else(|| "missing irreversible plane".to_string())?;
-            wavelet::inverse_97_openjph(
-                plane,
-                component.width as usize,
-                component.height as usize,
-                levels as u8,
-            )?;
+            synthesis.inverse_97(plane)?;
         }
     }
-    if header.cod.mct != 0 && components.len() >= 3 {
-        if reversible {
-            crate::codestream::inverse_rct(&mut components);
-        } else {
-            inverse_ict(&mut components);
+    Ok(ReconstructedPlanes {
+        components,
+        mct: header.cod.mct != 0,
+        reversible,
+        deferred_last_53,
+    })
+}
+
+impl ReconstructedPlanes {
+    pub(crate) fn into_samples(mut self) -> Vec<Component> {
+        debug_assert!(!self.deferred_last_53);
+        if self.mct {
+            if self.reversible {
+                crate::codestream::inverse_rct(&mut self.components);
+            } else {
+                inverse_ict(&mut self.components);
+            }
         }
-    }
-    for component in &mut components {
-        if let Some(plane) = &component.irreversible {
-            let scale = (1u32 << component.precision) as f32;
-            component.samples.resize(plane.len(), 0);
-            super::quant::scale_and_round::<false>(plane, &mut component.samples, scale);
+        for component in &mut self.components {
+            if let Some(plane) = &component.irreversible {
+                let scale = (1u32 << component.precision) as f32;
+                component.samples.resize(plane.len(), 0);
+                super::quant::scale_and_round::<false>(plane, &mut component.samples, scale);
+            }
         }
+        self.components
     }
-    Ok((components, header.cod.mct != 0))
 }
 
 fn find_next_tile_marker(data: &[u8], start: usize) -> Result<usize, String> {
@@ -713,11 +919,6 @@ fn find_next_tile_marker(data: &[u8], start: usize) -> Result<usize, String> {
 /// OpenJPH's irreversible colour transform, in single precision with the same
 /// constants and evaluation order as `gen_ict_forward`.
 fn forward_ict_f32(planes: &mut [Vec<f32>]) {
-    const ALPHA_RF: f32 = 0.299;
-    const ALPHA_GF: f32 = 0.587;
-    const ALPHA_BF: f32 = 0.114;
-    let beta_cb = (0.5f64 / (1.0f64 - f64::from(ALPHA_BF))) as f32;
-    let beta_cr = (0.5f64 / (1.0f64 - f64::from(ALPHA_RF))) as f32;
     let (red, rest) = planes.split_at_mut(1);
     let (green, blue) = rest.split_at_mut(1);
     for ((r, g), b) in red[0]
@@ -725,11 +926,13 @@ fn forward_ict_f32(planes: &mut [Vec<f32>]) {
         .zip(green[0].iter_mut())
         .zip(blue[0].iter_mut())
     {
-        let y = ALPHA_RF * *r + ALPHA_GF * *g + ALPHA_BF * *b;
-        *g = beta_cb * (*b - y);
-        *b = beta_cr * (*r - y);
-        *r = y;
+        [*r, *g, *b] = ict_sample(*r, *g, *b);
     }
+}
+
+fn ict_sample(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let y = ICT_R * r + ICT_G * g + ICT_B * b;
+    [y, ICT_CB * (b - y), ICT_CR * (r - y)]
 }
 
 fn forward_rct(components: &mut [Component]) {
@@ -746,12 +949,20 @@ fn forward_rct(components: &mut [Component]) {
     }
 }
 
-fn inverse_ict(components: &mut [Component]) {
+pub(crate) const ICT_TO_RGB: [f32; 4] = {
     const KR: f64 = 0.299f32 as f64;
     const KG: f64 = 0.587f32 as f64;
     const KB: f64 = 0.114f32 as f64;
-    const CR_TO_G: f32 = (2.0 * KR * (1.0 - KR) / KG) as f32;
-    const CB_TO_G: f32 = (2.0 * KB * (1.0 - KB) / KG) as f32;
+    [
+        (2.0 * (1.0 - KR)) as f32,
+        (2.0 * KR * (1.0 - KR) / KG) as f32,
+        (2.0 * KB * (1.0 - KB) / KG) as f32,
+        (2.0 * (1.0 - KB)) as f32,
+    ]
+};
+
+fn inverse_ict(components: &mut [Component]) {
+    let [cr_to_r, cr_to_g, cb_to_g, cb_to_b] = ICT_TO_RGB;
     let [y, cb, cr, ..] = components else { return };
     if let (Some(y), Some(cb), Some(cr)) = (
         &mut y.irreversible,
@@ -759,9 +970,9 @@ fn inverse_ict(components: &mut [Component]) {
         &mut cr.irreversible,
     ) {
         for ((y, cb), cr) in y.iter_mut().zip(cb).zip(cr) {
-            let r = *y + (2.0 * (1.0 - KR)) as f32 * *cr;
-            let g = *y - CR_TO_G * *cr - CB_TO_G * *cb;
-            let b = *y + (2.0 * (1.0 - KB)) as f32 * *cb;
+            let r = *y + cr_to_r * *cr;
+            let g = *y - cr_to_g * *cr - cb_to_g * *cb;
+            let b = *y + cb_to_b * *cb;
             (*y, *cb, *cr) = (r, g, b);
         }
     }
@@ -780,6 +991,88 @@ mod tests {
             quality: 0,
             insert_tlm: false,
         }
+    }
+
+    #[test]
+    fn interleaved_subbands_match_packed_transforms() {
+        for (width, height, levels) in [
+            (1, 19, 5),
+            (31, 21, 4),
+            (32, 1, 5),
+            (32, 2, 16),
+            (33, 3, 0),
+            (49, 4, 1),
+            (64, 7, 2),
+            (65, 25, 4),
+            (99, 97, 6),
+            (65, 3, 17),
+        ] {
+            let layout = wavelet::HtWaveletLayout::new(width, height, levels);
+            let area = width * height;
+            let packed: Vec<i32> = (0..area)
+                .map(|i| ((i * 197 + i * 19 % 43) % 4096) as i32 - 2048)
+                .collect();
+            let mut interleaved = vec![0; area];
+            let mut visited = vec![false; area];
+            for resolution in 0..=levels {
+                let bands = crate::geometry::subband_geometries(
+                    width as i32,
+                    height as i32,
+                    0,
+                    0,
+                    i32::from(levels),
+                    i32::from(resolution),
+                );
+                for band in bands {
+                    if band.width == 0 || band.height == 0 {
+                        continue;
+                    }
+                    let (x, y) = (band.offset_x as usize, band.offset_y as usize);
+                    let rows = layout.band_rows(resolution, band.orientation);
+                    let (start, stride) = rows.block(x, y);
+                    for dy in 0..band.height as usize {
+                        for dx in 0..band.width as usize {
+                            let destination = start + dy * stride + dx;
+                            assert!(!visited[destination]);
+                            visited[destination] = true;
+                            interleaved[destination] = packed[(y + dy) * width + x + dx];
+                        }
+                    }
+                }
+            }
+            assert!(visited.into_iter().all(|v| v));
+            let mut a: Vec<f32> = packed.iter().map(|&x| x as f32 / 8192.0).collect();
+            let mut b: Vec<f32> = interleaved.iter().map(|&x| x as f32 / 8192.0).collect();
+            wavelet::inverse_97_openjph(&mut a, width, height, levels).unwrap();
+            layout.inverse_97(&mut b).unwrap();
+            for (&v, w) in a.iter().zip(b) {
+                assert_eq!(
+                    v.to_bits(),
+                    w.to_bits(),
+                    "9/7 at {width}x{height}, {levels} levels"
+                );
+            }
+            let mut a = packed;
+            wavelet::inverse_53(&mut a, width, height, levels, 0, 0, false).unwrap();
+            let mut analyzed = a.clone();
+            layout.forward_53(&mut analyzed).unwrap();
+            assert_eq!(
+                analyzed, interleaved,
+                "forward 5/3 at {width}x{height}, {levels} levels"
+            );
+            layout.inverse_53(&mut interleaved, false).unwrap();
+            assert_eq!(a, interleaved, "5/3 at {width}x{height}, {levels} levels");
+        }
+    }
+
+    #[test]
+    fn deep_single_row_subband_strides_fit_the_plane() {
+        // A deep LL resolution can have one row even when width * 2^levels
+        // would exceed u32. The stride passed to cleanup must fit on 32-bit hosts.
+        let layout = wavelet::HtWaveletLayout::new(1 << 25, 2, 16);
+        let (start, stride) = layout.band_rows(0, 0).block(0, 0);
+        assert_eq!(start, 0);
+        assert!(stride <= 1 << 26);
     }
 
     #[test]
@@ -850,6 +1143,46 @@ mod tests {
             .sum();
         let mean = total as f64 / plane.len() as f64;
         assert!(mean < 2.0, "mean absolute error {mean}");
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn unquantized_block_rejection_preserves_ties_and_nonfinite_values() {
+        if !wavelet::avx2_available() {
+            return;
+        }
+        let (width, height, stride) = (17, 2, 23);
+        for missing in [0, 22, 29, 30] {
+            let cutoff = (1u32 << (30 - missing)) as f32 - 0.5;
+            for sign in [-1.0, 1.0] {
+                for (value, skipped) in [
+                    (0.0, true),
+                    (cutoff.next_down(), true),
+                    (cutoff, false),
+                    (cutoff.next_up(), false),
+                    (f32::INFINITY, false),
+                    (f32::NAN, false),
+                ] {
+                    for x in [0, 8, 16] {
+                        let mut plane = vec![f32::NAN; stride * height];
+                        for row in plane.chunks_exact_mut(stride) {
+                            row[..width].fill(-0.0);
+                        }
+                        plane[stride + x] = sign * value * 0.5;
+                        // SAFETY: AVX2 is detected and plane contains two complete rows.
+                        let rejected = unsafe {
+                            below_coding_plane(&plane, stride, width, height, 2.0, missing)
+                        };
+                        assert_eq!(rejected, skipped, "value {value}, x {x}, missing {missing}");
+                        if rejected {
+                            let mut quantized = vec![0; width];
+                            quantize(&plane[stride..stride + width], &mut quantized, 2.0);
+                            assert!(irreversible_block_is_empty(&quantized, missing));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
