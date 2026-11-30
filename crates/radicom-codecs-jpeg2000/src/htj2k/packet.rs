@@ -173,6 +173,35 @@ pub(crate) fn encode_ht_packet(bands: &[PrecinctBand], output: &mut Vec<u8>) {
     let mut skipped_subbands = 0usize;
 
     for band in bands {
+        if band.code_block_count_x == 1 && band.code_block_count_y == 1 {
+            let block = band.code_blocks.first().filter(|block| {
+                block.local_x == 0
+                    && block.local_y == 0
+                    && block.total_passes > 0
+                    && !block.data.is_empty()
+            });
+            if let Some(block) = block {
+                if !coded {
+                    header.write_bit(true);
+                    for _ in 0..skipped_subbands {
+                        header.write_bit(false);
+                    }
+                    coded = true;
+                }
+                header.write_bit(true);
+                for _ in 0..block.zero_bitplanes {
+                    header.write_bit(false);
+                }
+                header.write_bit(true);
+                write_cleanup_length(&mut header, block.data.len());
+                body.push(block.data.as_slice());
+            } else if coded {
+                header.write_bit(false);
+            } else {
+                skipped_subbands += 1;
+            }
+            continue;
+        }
         let inclusion = HtTree::from_inclusion(band);
         if inclusion.is_empty() {
             if coded {
@@ -241,14 +270,7 @@ pub(crate) fn encode_ht_packet(bands: &[PrecinctBand], output: &mut Vec<u8>) {
                     mmsb_flags.set(x >> level, y >> level, level, 1);
                 }
 
-                header.write_bit(false);
-                let length = block.data.len();
-                let bits = bit_length(length).saturating_sub(3);
-                for _ in 0..bits {
-                    header.write_bit(true);
-                }
-                header.write_bit(false);
-                header.write_bits(length as u32, (bits + 3) as u8);
+                write_cleanup_length(&mut header, block.data.len());
             }
         }
 
@@ -269,6 +291,16 @@ pub(crate) fn encode_ht_packet(bands: &[PrecinctBand], output: &mut Vec<u8>) {
     for block in body {
         output.extend_from_slice(block);
     }
+}
+
+fn write_cleanup_length(header: &mut BitWriter, length: usize) {
+    header.write_bit(false); // Single cleanup pass.
+    let bits = bit_length(length).saturating_sub(3);
+    for _ in 0..bits {
+        header.write_bit(true);
+    }
+    header.write_bit(false);
+    header.write_bits(length as u32, (bits + 3) as u8);
 }
 
 /// Decodes one HT packet, returning the number of consumed bytes and the
@@ -295,6 +327,29 @@ pub(crate) fn decode_ht_packet<'a>(
     let mut pending = Vec::new();
 
     for band in bands {
+        if band.code_block_count_x == 1 && band.code_block_count_y == 1 {
+            if reader.read_bit()? {
+                if let Some(block) = band
+                    .code_blocks
+                    .first()
+                    .filter(|block| block.local_x == 0 && block.local_y == 0)
+                {
+                    let mut missing = 0u8;
+                    while !reader.read_bit()? {
+                        missing = missing.checked_add(1).ok_or("invalid missing MSB count")?;
+                    }
+                    if decode_pass_count(&mut reader)? > 1 {
+                        return Err("HTJ2K refinement passes are not supported".into());
+                    }
+                    pending.push(Pending {
+                        index: block.index,
+                        length: decode_ht_cleanup_length(&mut reader)?,
+                        zero_bitplanes: missing,
+                    });
+                }
+            }
+            continue;
+        }
         let width = band.code_block_count_x.max(1) as usize;
         let height = band.code_block_count_y.max(1) as usize;
         let mut inclusion = HtTree::new(width, height, 0);

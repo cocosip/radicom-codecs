@@ -3,8 +3,6 @@
 //! (`Jpeg2000StandardGeometry` / `Jpeg2000StandardModel`) and ISO/IEC
 //! 15444-1 Annex B.
 
-use std::collections::BTreeMap;
-
 pub(crate) fn floor_log2(value: i32) -> i32 {
     let mut value = value;
     let mut result = 0;
@@ -246,7 +244,7 @@ pub(crate) const MAX_SAMPLES: u64 = 1 << 28;
 
 /// Upper bound on the number of precincts whose state is materialised for one
 /// tile. A hostile SIZ/COD pair (tiny precinct exponent over a large image) can
-/// otherwise turn a few dozen bytes into millions of `BTreeMap` entries before
+/// otherwise turn a few dozen bytes into millions of precinct entries before
 /// any packet is validated. Realistic DICOM streams use the default 15/15
 /// precincts (one precinct per resolution) or modest multi-precinct grids that
 /// stay far below this; the bound keeps worst-case precinct state around a few
@@ -292,7 +290,7 @@ pub(crate) struct Component {
     pub(crate) coefficients: Vec<i32>,
     pub(crate) irreversible: Option<Vec<f32>>,
     pub(crate) samples: Vec<i32>,
-    bands: BTreeMap<i32, BTreeMap<i32, Vec<PrecinctBand>>>,
+    bands: Vec<Vec<Vec<PrecinctBand>>>,
 }
 
 impl Component {
@@ -346,62 +344,52 @@ impl Component {
             coefficients,
             irreversible: None,
             samples: Vec::new(),
-            bands: BTreeMap::new(),
+            bands: Vec::new(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn precincts(&self, resolution: i32) -> Vec<i32> {
-        self.bands
-            .get(&resolution)
-            .map(|map| {
-                map.iter()
-                    .filter(|(_, bands)| !bands.is_empty())
-                    .map(|(precinct, _)| *precinct)
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.precincts_including_empty(resolution)
+            .filter(|&p| !self.bands(resolution, p).is_empty())
+            .collect()
     }
 
-    pub(crate) fn precincts_including_empty(&self, resolution: i32) -> Vec<i32> {
-        self.bands
-            .get(&resolution)
-            .map(|map| map.keys().copied().collect())
-            .unwrap_or_default()
+    pub(crate) fn precincts_including_empty(&self, resolution: i32) -> std::ops::Range<i32> {
+        0..self.precinct_count(resolution)
     }
 
     pub(crate) fn precinct_count(&self, resolution: i32) -> i32 {
         self.bands
-            .get(&resolution)
-            .map_or(0, |map| map.len() as i32)
+            .get(resolution as usize)
+            .map_or(0, |precincts| precincts.len() as i32)
     }
 
     pub(crate) fn code_blocks(&self) -> impl Iterator<Item = &CodeBlock> {
         self.bands
-            .values()
-            .flat_map(BTreeMap::values)
+            .iter()
+            .flatten()
             .flatten()
             .flat_map(|band| &band.code_blocks)
     }
 
     pub(crate) fn code_blocks_mut(&mut self) -> impl Iterator<Item = &mut CodeBlock> {
         self.bands
-            .values_mut()
-            .flat_map(BTreeMap::values_mut)
+            .iter_mut()
+            .flatten()
             .flatten()
             .flat_map(|band| &mut band.code_blocks)
     }
 
     pub(crate) fn has_precinct(&self, resolution: i32, precinct: i32) -> bool {
-        self.bands
-            .get(&resolution)
-            .is_some_and(|map| map.contains_key(&precinct))
+        self.precincts_including_empty(resolution)
+            .contains(&precinct)
     }
 
     pub(crate) fn bands(&self, resolution: i32, precinct: i32) -> &[PrecinctBand] {
         self.bands
-            .get(&resolution)
-            .and_then(|map| map.get(&precinct))
+            .get(resolution as usize)
+            .and_then(|bands| bands.get(precinct as usize))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -412,15 +400,15 @@ impl Component {
         precinct: i32,
     ) -> Option<&mut Vec<PrecinctBand>> {
         self.bands
-            .get_mut(&resolution)
-            .and_then(|map| map.get_mut(&precinct))
+            .get_mut(resolution as usize)
+            .and_then(|bands| bands.get_mut(precinct as usize))
     }
 
     #[cfg(test)]
     pub(crate) fn all_code_blocks(&self) -> Vec<CodeBlock> {
         let mut blocks = Vec::new();
-        for precincts in self.bands.values() {
-            for bands in precincts.values() {
+        for precincts in &self.bands {
+            for bands in precincts {
                 for band in bands {
                     blocks.extend(band.code_blocks.iter().cloned());
                 }
@@ -472,7 +460,7 @@ impl Component {
                 .unwrap_or((15, 15));
             let precinct_info =
                 PrecinctInfo::new(resolution_geom, i32::from(px_exp), i32::from(py_exp))?;
-            // Bound the precinct state before allocating the BTreeMap: a
+            // Bound the precinct state before allocating the table: a
             // malformed codestream must not be able to amplify a tiny header
             // into hundreds of megabytes of empty precinct entries.
             let precincts =
@@ -483,13 +471,7 @@ impl Component {
             if total_precincts > MAX_PRECINCTS {
                 return Err("precinct count exceeds the supported limit".into());
             }
-            let mut precinct_map: BTreeMap<i32, Vec<PrecinctBand>> = BTreeMap::new();
-            for y in 0..precinct_info.count_y {
-                for x in 0..precinct_info.count_x {
-                    precinct_map.insert(x + y * precinct_info.count_x, Vec::new());
-                }
-            }
-            self.bands.insert(resolution, precinct_map);
+            let mut precinct_bands = vec![Vec::new(); precincts as usize];
 
             for subband in subbands {
                 if subband.width == 0 || subband.height == 0 {
@@ -517,7 +499,10 @@ impl Component {
                             orientation: subband.orientation,
                             code_block_count_x: window.width.max(1),
                             code_block_count_y: window.height.max(1),
-                            code_blocks: Vec::new(),
+                            code_blocks: Vec::with_capacity(
+                                window.width.min(block_count_x) as usize
+                                    * window.height.min(block_count_y) as usize,
+                            ),
                         };
                         for local_y in 0..window.height {
                             let block_y = window.y + local_y;
@@ -563,16 +548,11 @@ impl Component {
                                 global_index += 1;
                             }
                         }
-                        if let Some(list) = self
-                            .bands
-                            .get_mut(&resolution)
-                            .and_then(|map| map.get_mut(&precinct_index))
-                        {
-                            list.push(band);
-                        }
+                        precinct_bands[precinct_index as usize].push(band);
                     }
                 }
             }
+            self.bands.push(precinct_bands);
         }
         Ok(())
     }
@@ -727,7 +707,7 @@ mod tests {
     #[test]
     fn oversized_precinct_count_is_rejected_before_allocation() {
         // 4096x4096 with precinct exponent 0 is ~16.7M precincts; this must be
-        // rejected by the geometry check before the BTreeMap is populated.
+        // rejected by the geometry check before the precinct table is populated.
         let geometry = ResolutionGeometry {
             width: 4096,
             height: 4096,

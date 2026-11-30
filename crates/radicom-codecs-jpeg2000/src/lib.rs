@@ -574,7 +574,7 @@ fn operate_ht(
                 .data()
                 .map_err(|e| error(codec, "decode", format!("frame {i}: {e}")))?;
             frames.push(
-                frame::decode_ht(
+                frame::decode_ht_buffer(
                     &layout,
                     bytes.as_ref(),
                     expected_progression,
@@ -584,7 +584,7 @@ fn operate_ht(
             );
         }
         for frame in frames {
-            dst.add_frame(frame)
+            dst.add_frame_buffer(frame)
                 .map_err(|e| error(codec, "decode", e.to_string()))?;
         }
         Ok(())

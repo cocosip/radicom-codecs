@@ -240,31 +240,53 @@ unsafe fn quantize_row_avx2<const SIGN_MAGNITUDE: bool>(
     use std::arch::x86_64::*;
 
     let scale = _mm256_set1_ps(delta_inv);
-    let positive_limit = _mm256_set1_ps(2_147_483_648.0);
-    let max = _mm256_set1_epi32(i32::MAX);
-    let sign_bit = _mm256_set1_epi32(i32::MIN);
     let (source, tail) = coefficients.as_chunks::<8>();
     let (dest, tail_out) = out.as_chunks_mut::<8>();
     for (row, output) in source.iter().zip(dest) {
         // SAFETY: the chunk contains eight readable floats.
         let values = unsafe { _mm256_loadu_ps(row.as_ptr()) };
-        let scaled = _mm256_mul_ps(values, scale);
-        // Match the scalar saturating cast, including NaN -> 0.
-        let ordered = _mm256_cmp_ps::<_CMP_ORD_Q>(scaled, scaled);
-        let rounded = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-            _mm256_and_ps(scaled, ordered),
-        );
-        let overflow = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(rounded, positive_limit));
-        let as_int = _mm256_blendv_epi8(_mm256_cvttps_epi32(rounded), max, overflow);
-        let result = if SIGN_MAGNITUDE {
-            _mm256_or_si256(_mm256_abs_epi32(as_int), _mm256_and_si256(as_int, sign_bit))
-        } else {
-            as_int
-        };
+        let result = quantize_lanes::<SIGN_MAGNITUDE>(values, scale);
         // SAFETY: the chunk contains eight writable integers.
         unsafe { _mm256_storeu_si256(output.as_mut_ptr().cast(), result) };
     }
     quantize_row::<SIGN_MAGNITUDE>(tail, tail_out, delta_inv);
+}
+
+#[cfg(target_arch = "x86")]
+use std::arch::x86 as simd;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64 as simd;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub(super) fn quantize_lanes<const SIGN_MAGNITUDE: bool>(
+    values: simd::__m256,
+    scale: simd::__m256,
+) -> simd::__m256i {
+    use simd::*;
+    let scaled = _mm256_mul_ps(values, scale);
+    // Match the scalar saturating cast, including NaN -> 0.
+    let ordered = _mm256_cmp_ps::<_CMP_ORD_Q>(scaled, scaled);
+    let rounded = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+        _mm256_and_ps(scaled, ordered),
+    );
+    let overflow = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(
+        rounded,
+        _mm256_set1_ps(2_147_483_648.0),
+    ));
+    let as_int = _mm256_blendv_epi8(
+        _mm256_cvttps_epi32(rounded),
+        _mm256_set1_epi32(i32::MAX),
+        overflow,
+    );
+    if SIGN_MAGNITUDE {
+        _mm256_or_si256(
+            _mm256_abs_epi32(as_int),
+            _mm256_and_si256(as_int, _mm256_set1_epi32(i32::MIN)),
+        )
+    } else {
+        as_int
+    }
 }
 
 /// Decodes the coefficient-domain delta for one subband and code-block.

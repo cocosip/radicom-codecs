@@ -267,6 +267,15 @@ fn decode_mel_vlc_core(
         vlc_value = vlc.advance(u32::from(t1 & 0x7));
 
         let mut uvlc_mode = (u32::from(t0 & 0x8) << 3) | (u32::from(t1 & 0x8) << 4);
+        if uvlc_mode == 0 {
+            // With no U offset the first row uses kappa = 1 for both quads.
+            unsafe {
+                states.add(sp + 1).write(1);
+                states.add(sp + 3).write(1);
+            }
+            sp += 4;
+            continue;
+        }
         if uvlc_mode == 0xC0 {
             run -= 2;
             uvlc_mode += if run == -1 { 0x40 } else { 0 };
@@ -344,11 +353,13 @@ fn decode_mel_vlc_core(
             // SAFETY: This slot belongs to the current quad pair.
             unsafe { states.add(sp).write(t0) };
             x += 2;
-            context = (u32::from(t0 & 0x40) << 2) | (u32::from(t0 & 0x80) << 1);
+            context = u32::from(t0 & 0xC0 != 0) << 8;
             context |= u32::from(n0 & 0x80);
             context |= u32::from(n1 & 0xA0) << 2;
             context |= u32::from(n2 & 0x20) << 4;
-            vlc_value = vlc.advance(u32::from(t0 & 0x7));
+            // Both VLC lookups fit in the initial 32-bit window.
+            let t0_len = u32::from(t0 & 7);
+            vlc_value >>= t0_len;
 
             let mut t1 = later_vlc[context as usize + (vlc_value & 0x7F) as usize];
             if context == 0 && x < width {
@@ -362,14 +373,21 @@ fn decode_mel_vlc_core(
             // SAFETY: This slot belongs to the current quad pair.
             unsafe { states.add(sp + 2).write(t1) };
             x += 2;
-            context = (u32::from(t1 & 0x40) << 2) | (u32::from(t1 & 0x80) << 1);
+            context = u32::from(t1 & 0xC0 != 0) << 8;
             context |= u32::from(n1 & 0x80);
-            vlc_value = vlc.advance(u32::from(t1 & 0x7));
+            let vlc_len = t0_len + u32::from(t1 & 7);
+            vlc_value >>= u32::from(t1 & 7);
 
             let uvlc_mode = (u32::from(t0 & 0x8) << 3) | (u32::from(t1 & 0x8) << 4);
+            if uvlc_mode == 0 {
+                vlc.advance(vlc_len);
+                // The later-row residual slots were cleared before decoding.
+                sp += 4;
+                continue;
+            }
             let pair = UVLC_LATER_SHORT[((uvlc_mode << 2) | (vlc_value & 0xFF)) as usize];
             if pair != UVLC_NEEDS_MORE_BITS {
-                vlc.advance(u32::from(pair & 15));
+                vlc.advance(vlc_len + u32::from(pair & 15));
                 // SAFETY: Both residual slots belong to the current quad pair.
                 unsafe {
                     states.add(sp + 1).write((pair >> 4) & 63);
@@ -380,7 +398,7 @@ fn decode_mel_vlc_core(
             }
             let mut uvlc_entry =
                 u32::from(later_uvlc[uvlc_mode as usize + (vlc_value & 0x3F) as usize]);
-            vlc_value = vlc.advance(uvlc_entry & 0x7);
+            vlc_value = vlc.advance(vlc_len + (uvlc_entry & 0x7));
             uvlc_entry >>= 3;
             let suffix_length = uvlc_entry & 0xF;
             let suffix = vlc_value & mask_low_bits(suffix_length);
@@ -1169,8 +1187,48 @@ impl UvlcTuple {
     }
 }
 
+#[derive(Default)]
+pub(super) struct CleanupEncoder {
+    mel_bytes: Vec<u8>,
+    vlc_bytes: Vec<u8>,
+}
+
+impl CleanupEncoder {
+    fn writers(&mut self) -> (MelWriter, ReverseVlcWriter, MagSgnWriter) {
+        (
+            MelWriter {
+                bytes: std::mem::take(&mut self.mel_bytes),
+                ..MelWriter::new()
+            },
+            ReverseVlcWriter {
+                tail: std::mem::take(&mut self.vlc_bytes),
+                ..ReverseVlcWriter::new()
+            },
+            MagSgnWriter::new(),
+        )
+    }
+
+    fn finish(
+        &mut self,
+        mut mel: MelWriter,
+        mut vlc: ReverseVlcWriter,
+        mut ms: MagSgnWriter,
+    ) -> Vec<u8> {
+        mel.terminate_with(&mut vlc);
+        ms.terminate();
+        let mut vlc = vlc.into_bytes();
+        let result = assemble(ms.into_bytes(), &mel.bytes, &vlc);
+        mel.bytes.clear();
+        vlc.clear();
+        self.mel_bytes = mel.bytes;
+        self.vlc_bytes = vlc;
+        result
+    }
+}
+
 /// Encodes one HT cleanup pass from sign-magnitude coefficients.
-pub(crate) fn encode_cleanup(
+pub(super) fn encode_cleanup(
+    encoder: &mut CleanupEncoder,
     coefficients: &[i32],
     width: usize,
     height: usize,
@@ -1186,21 +1244,20 @@ pub(crate) fn encode_cleanup(
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if width >= 16 && crate::wavelet::avx2_available() {
-        let mut mel = MelWriter::new();
-        let mut vlc = ReverseVlcWriter::new();
-        let mut ms = MagSgnWriter::new();
+        let (mut mel, mut vlc, mut ms) = encoder.writers();
         // SAFETY: The CPU supports AVX2. The kernel pads partial groups before vector loads.
         unsafe {
             encode_avx2::encode_rows(coefficients, width, bit_plane, &mut mel, &mut vlc, &mut ms)
         };
-        return Ok(finish_cleanup(mel, vlc, ms));
+        return Ok(encoder.finish(mel, vlc, ms));
     }
-    encode_quad_rows(coefficients, width, height, bit_plane)
+    encode_quad_rows(encoder, coefficients, width, height, bit_plane)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_reversible_plane(
+    encoder: &mut CleanupEncoder,
     coefficients: &[i32],
     width: usize,
     height: usize,
@@ -1212,50 +1269,112 @@ pub(super) fn encode_reversible_plane(
     if bit_plane <= 0 {
         return Err("HTJ2K cleanup pass requires a positive CUP bit-plane".into());
     }
-    let mut mel = MelWriter::new();
-    let mut vlc = ReverseVlcWriter::new();
-    let mut ms = MagSgnWriter::new();
+    let (mut mel, mut vlc, mut ms) = encoder.writers();
     // SAFETY: The caller checked AVX2 and the rows come from a validated subband.
-    if unsafe {
-        encode_avx2::encode_block_rows::<true>(
+    let present = unsafe {
+        encode_avx2::encode_block_rows::<true, false>(
             coefficients,
             width,
             height,
             stride,
             align,
+            1.0,
             bit_plane,
             &mut mel,
             &mut vlc,
             &mut ms,
         )
-    } {
-        Ok(Some(finish_cleanup(mel, vlc, ms)))
-    } else {
-        Ok(None)
+    };
+    Ok(encoder.finish_optional(present, mel, vlc, ms))
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(super) fn encode_quantized_plane(
+    encoder: &mut CleanupEncoder,
+    plane: &[f32],
+    width: usize,
+    height: usize,
+    stride: usize,
+    scale: f32,
+    missing: u32,
+) -> Option<Vec<u8>> {
+    let (mut mel, mut vlc, mut ms) = encoder.writers();
+    // SAFETY: f32 and i32 share size and alignment. All bit patterns are valid
+    // i32 values and the quantizing kernel reads them back as f32 lanes.
+    let words = unsafe { std::slice::from_raw_parts(plane.as_ptr().cast(), plane.len()) };
+    // SAFETY: The caller detected AVX2 and validated the block geometry.
+    let present = unsafe {
+        encode_avx2::encode_block_rows::<false, true>(
+            words,
+            width,
+            height,
+            stride,
+            0,
+            scale,
+            30 - missing as i32,
+            &mut mel,
+            &mut vlc,
+            &mut ms,
+        )
+    };
+    encoder.finish_optional(present, mel, vlc, ms)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+impl CleanupEncoder {
+    fn finish_optional(
+        &mut self,
+        present: bool,
+        mut mel: MelWriter,
+        mut vlc: ReverseVlcWriter,
+        ms: MagSgnWriter,
+    ) -> Option<Vec<u8>> {
+        if present {
+            Some(self.finish(mel, vlc, ms))
+        } else {
+            mel.bytes.clear();
+            vlc.tail.clear();
+            self.mel_bytes = mel.bytes;
+            self.vlc_bytes = vlc.tail;
+            None
+        }
     }
 }
 
 fn encode_quad_rows(
+    encoder: &mut CleanupEncoder,
     coefficients: &[i32],
     width: usize,
     height: usize,
     bit_plane: i32,
 ) -> Result<Vec<u8>, String> {
-    let mut mel = MelWriter::new();
-    let mut vlc = ReverseVlcWriter::new();
-    let mut ms = MagSgnWriter::new();
-    let mut e_values = vec![0i32; width.div_ceil(2) + 2];
-    let mut context_values = vec![0i32; width.div_ceil(2) + 2];
-    let mut quads = vec![QuadInfo::default(); width.div_ceil(2)];
+    let (mut mel, mut vlc, mut ms) = encoder.writers();
+    let count = width.div_ceil(2);
+    let mut stack = ([0; 10], [0; 10], [QuadInfo::default(); 8]);
+    let mut heap;
+    let (e_values, context_values, quads) = if count <= 8 {
+        (
+            &mut stack.0[..count + 2],
+            &mut stack.1[..count + 2],
+            &mut stack.2[..count],
+        )
+    } else {
+        heap = (
+            vec![0; count + 2],
+            vec![0; count + 2],
+            vec![QuadInfo::default(); count],
+        );
+        (&mut heap.0[..], &mut heap.1[..], &mut heap.2[..])
+    };
 
     encode_initial_quad_row(
         coefficients,
         width,
         height,
         bit_plane,
-        &mut e_values,
-        &mut context_values,
-        &mut quads,
+        e_values,
+        context_values,
+        quads,
         &mut mel,
         &mut vlc,
         &mut ms,
@@ -1265,21 +1384,15 @@ fn encode_quad_rows(
         width,
         height,
         bit_plane,
-        &mut e_values,
-        &mut context_values,
-        &mut quads,
+        e_values,
+        context_values,
+        quads,
         &mut mel,
         &mut vlc,
         &mut ms,
     )?;
 
-    Ok(finish_cleanup(mel, vlc, ms))
-}
-
-fn finish_cleanup(mut mel: MelWriter, mut vlc: ReverseVlcWriter, mut ms: MagSgnWriter) -> Vec<u8> {
-    mel.terminate_with(&mut vlc);
-    ms.terminate();
-    assemble(ms.into_bytes(), mel.into_bytes(), vlc.into_bytes())
+    Ok(encoder.finish(mel, vlc, ms))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1671,11 +1784,11 @@ fn lookup_vlc(table: &[u16; 2048], context: u16, rho: u16, eps: u16) -> Result<V
     })
 }
 
-fn assemble(mut mag_sgn: Vec<u8>, mel: Vec<u8>, vlc: Vec<u8>) -> Vec<u8> {
+fn assemble(mut mag_sgn: Vec<u8>, mel: &[u8], vlc: &[u8]) -> Vec<u8> {
     let scup = mel.len() + vlc.len();
     mag_sgn.reserve(scup);
-    mag_sgn.extend_from_slice(&mel);
-    mag_sgn.extend_from_slice(&vlc);
+    mag_sgn.extend_from_slice(mel);
+    mag_sgn.extend_from_slice(vlc);
     let last = mag_sgn.len() - 1;
     mag_sgn[last] = (scup >> 4) as u8;
     mag_sgn[last - 1] = (mag_sgn[last - 1] & 0xF0) | (scup & 0x0F) as u8;
@@ -1760,10 +1873,6 @@ impl MelWriter {
             self.bytes.push(mel_tmp as u8);
             vlc.flush_tmp();
         }
-    }
-
-    fn into_bytes(self) -> Vec<u8> {
-        self.bytes
     }
 
     fn emit_bit(&mut self, bit: u8) {
@@ -1984,6 +2093,58 @@ mod tests {
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
+    fn fused_quantization_matches_packed_cleanup() {
+        if !crate::wavelet::avx2_available() {
+            return;
+        }
+        let stride = 53;
+        for (width, height) in [(16, 1), (17, 3), (32, 4), (49, 5)] {
+            let mut plane = vec![f32::INFINITY; stride * height];
+            for (y, row) in plane.chunks_exact_mut(stride).enumerate() {
+                for (x, value) in row[..width].iter_mut().enumerate() {
+                    *value = ((x * 97 + y * 103) % 251) as f32 - 124.5;
+                }
+            }
+            for scale in [0.001, 1.0, 65536.0] {
+                let mut packed = vec![0; width * height];
+                for (src, dst) in plane
+                    .chunks_exact(stride)
+                    .zip(packed.chunks_exact_mut(width))
+                {
+                    super::super::quant::quantize(&src[..width], dst, scale);
+                }
+                let bit_plane = 4;
+                let expected = packed
+                    .iter()
+                    .any(|v| (v & i32::MAX) >> bit_plane != 0)
+                    .then(|| {
+                        encode_quad_rows(
+                            &mut CleanupEncoder::default(),
+                            &packed,
+                            width,
+                            height,
+                            bit_plane,
+                        )
+                        .unwrap()
+                    });
+                assert_eq!(
+                    encode_quantized_plane(
+                        &mut CleanupEncoder::default(),
+                        &plane,
+                        width,
+                        height,
+                        stride,
+                        scale,
+                        30 - bit_plane as u32,
+                    ),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
     fn reversible_plane_cleanup_matches_scalar_packing() {
         if !crate::wavelet::avx2_available() {
             return;
@@ -2004,10 +2165,25 @@ mod tests {
                         (value.unsigned_abs() << align | (value as u32 & 0x8000_0000)) as i32
                     })
                     .collect();
-                let expected = encode_quad_rows(&packed, width, height, align as i32).unwrap();
+                let expected = encode_quad_rows(
+                    &mut CleanupEncoder::default(),
+                    &packed,
+                    width,
+                    height,
+                    align as i32,
+                )
+                .unwrap();
                 assert_eq!(
-                    encode_reversible_plane(&plane, width, height, stride, align, 30 - align)
-                        .unwrap(),
+                    encode_reversible_plane(
+                        &mut CleanupEncoder::default(),
+                        &plane,
+                        width,
+                        height,
+                        stride,
+                        align,
+                        30 - align
+                    )
+                    .unwrap(),
                     Some(expected),
                 );
             }
@@ -2015,7 +2191,16 @@ mod tests {
                 row[..width].fill(0);
             }
             assert_eq!(
-                encode_reversible_plane(&plane, width, height, stride, 15, 15).unwrap(),
+                encode_reversible_plane(
+                    &mut CleanupEncoder::default(),
+                    &plane,
+                    width,
+                    height,
+                    stride,
+                    15,
+                    15
+                )
+                .unwrap(),
                 None,
             );
         }
@@ -2082,8 +2267,22 @@ mod tests {
                         sign | magnitude
                     })
                     .collect();
-                let actual = encode_cleanup(&samples, width, height, (30 - plane) as u32).unwrap();
-                let expected = encode_quad_rows(&samples, width, height, plane).unwrap();
+                let actual = encode_cleanup(
+                    &mut CleanupEncoder::default(),
+                    &samples,
+                    width,
+                    height,
+                    (30 - plane) as u32,
+                )
+                .unwrap();
+                let expected = encode_quad_rows(
+                    &mut CleanupEncoder::default(),
+                    &samples,
+                    width,
+                    height,
+                    plane,
+                )
+                .unwrap();
                 assert_eq!(actual, expected, "width={width} plane={plane}");
             }
         }
@@ -2110,7 +2309,14 @@ mod tests {
             })
             .collect();
         for missing in [1, 7, 12, 23] {
-            let segment = encode_cleanup(&samples, width, height, missing).unwrap();
+            let segment = encode_cleanup(
+                &mut CleanupEncoder::default(),
+                &samples,
+                width,
+                height,
+                missing,
+            )
+            .unwrap();
             let end = segment.len();
             let scup = 16 * usize::from(segment[end - 1]) + usize::from(segment[end - 2] & 15);
             let mut states = vec![0; stride * (height / 2 + 1)];
@@ -2180,7 +2386,14 @@ mod tests {
             })
             .collect();
         let missing = 12;
-        let segment = encode_cleanup(&samples, width, height, missing).unwrap();
+        let segment = encode_cleanup(
+            &mut CleanupEncoder::default(),
+            &samples,
+            width,
+            height,
+            missing,
+        )
+        .unwrap();
         let mut decoder = CleanupDecoder::default();
         let (length, state_stride, bit_plane) =
             decoder.prepare(&segment, width, height, missing).unwrap();
@@ -2275,9 +2488,18 @@ mod tests {
                 };
             }
             for plane in 1..=30 {
-                let expected = encode_quad_rows(&samples, width, 9, plane).unwrap();
+                let expected =
+                    encode_quad_rows(&mut CleanupEncoder::default(), &samples, width, 9, plane)
+                        .unwrap();
                 assert_eq!(
-                    encode_cleanup(&samples, width, 9, (30 - plane) as u32).unwrap(),
+                    encode_cleanup(
+                        &mut CleanupEncoder::default(),
+                        &samples,
+                        width,
+                        9,
+                        (30 - plane) as u32
+                    )
+                    .unwrap(),
                     expected,
                     "width {width}, plane {plane}"
                 );
@@ -2552,7 +2774,14 @@ mod tests {
                 })
             })
             .collect();
-        let encoded = encode_cleanup(&coefficients, width, height, 20).unwrap();
+        let encoded = encode_cleanup(
+            &mut CleanupEncoder::default(),
+            &coefficients,
+            width,
+            height,
+            20,
+        )
+        .unwrap();
         let mut decoder = CleanupDecoder::default();
         let decoded = decoder.decode(&encoded, width, height, 20).unwrap();
         let unscaled: Vec<i32> = decoded
@@ -2577,7 +2806,8 @@ mod tests {
     #[test]
     fn zero_cleanup_pass_round_trips() {
         let coefficients = vec![0i32; 16];
-        let encoded = encode_cleanup(&coefficients, 4, 4, 10).unwrap();
+        let encoded =
+            encode_cleanup(&mut CleanupEncoder::default(), &coefficients, 4, 4, 10).unwrap();
         let mut decoder = CleanupDecoder::default();
         let decoded = decoder.decode(&encoded, 4, 4, 10).unwrap();
         assert_eq!(decoded, coefficients);
@@ -2634,7 +2864,14 @@ mod random_tests {
                 let value = magnitude << shift;
                 *slot = sign_magnitude(if i % 5 == 0 { -value } else { value });
             }
-            let encoded = encode_cleanup(&coefficients, width, height, missing).unwrap();
+            let encoded = encode_cleanup(
+                &mut CleanupEncoder::default(),
+                &coefficients,
+                width,
+                height,
+                missing,
+            )
+            .unwrap();
             let decoded = decoder.decode(&encoded, width, height, missing).unwrap();
             let expected: Vec<i32> = coefficients.iter().map(|&v| unscale(v, shift)).collect();
             let actual: Vec<i32> = decoded.iter().map(|&v| unscale(v, shift)).collect();
@@ -2663,7 +2900,8 @@ mod vector_dump {
                 }
             })
             .collect();
-        let encoded = encode_cleanup(&coefficients, 4, 4, 20).unwrap();
+        let encoded =
+            encode_cleanup(&mut CleanupEncoder::default(), &coefficients, 4, 4, 20).unwrap();
         let hex: String = encoded.iter().map(|b| format!("{b:02X}")).collect();
         assert_eq!(hex, "D11DA41939FA40AEFAE5CCD700");
     }

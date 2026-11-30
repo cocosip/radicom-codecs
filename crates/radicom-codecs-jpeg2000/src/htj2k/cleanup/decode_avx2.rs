@@ -100,7 +100,7 @@ unsafe fn decode_groups<T: Copy + Default, const PARTIAL: bool>(
     // Beyond the segment, HT MagSgn supplies an unlimited string of one bits.
     let word_count = data.len().div_ceil(4).min(width * height);
     unstuff_words(data, word_count, words);
-    words.push(u32::MAX);
+    words.extend_from_slice(&[u32::MAX; 4]);
     let end = _mm256_set1_epi32((word_count * 4) as i32);
     let zero = _mm256_setzero_si256();
     let one = _mm256_set1_epi32(1);
@@ -206,15 +206,58 @@ unsafe fn decode_groups<T: Copy + Default, const PARTIAL: bool>(
             );
             let mut starts =
                 _mm256_add_epi32(_mm256_sub_epi32(prefix, total), _mm256_set1_epi32(position));
+            let first_bit = position;
+            let middle_bit = position + _mm256_extract_epi32::<3>(prefix);
             position += _mm256_extract_epi32::<7>(prefix);
             let mut samples = [zero; 4];
             let mut vn = [zero; 4];
+            // A four-byte window starting at a byte boundary covers at least
+            // 25 bits from each quad's first bit. Reserve one for the sign
+            // inspected by a trailing zero-length field without advancing.
+            let short = _mm256_movemask_epi8(_mm256_cmpgt_epi32(total, _mm256_set1_epi32(24))) == 0;
+            let window_at = |bits| {
+                let offset = _mm256_min_epi32(_mm256_srli_epi32::<3>(bits), end);
+                // SAFETY: The extra fill word makes even the final window readable.
+                let word = unsafe { _mm256_i32gather_epi32::<1>(words.as_ptr().cast(), offset) };
+                _mm256_srlv_epi32(word, _mm256_and_si256(bits, _mm256_set1_epi32(7)))
+            };
+            let mut packed = if short {
+                // Four short quads occupy at most 12 bytes plus a partial
+                // byte. Select their four-byte windows within each half.
+                let first_byte = (first_bit / 8) as usize;
+                let middle_byte = (middle_bit / 8) as usize;
+                let load = |offset: usize| unsafe {
+                    _mm_loadu_si128(
+                        words
+                            .as_ptr()
+                            .cast::<u8>()
+                            .add(offset.min(word_count * 4))
+                            .cast(),
+                    )
+                };
+                let window = _mm256_set_m128i(load(middle_byte), load(first_byte));
+                let bases = _mm256_set_m128i(
+                    _mm_set1_epi32(middle_byte as i32),
+                    _mm_set1_epi32(first_byte as i32),
+                );
+                let offset = _mm256_sub_epi32(_mm256_srli_epi32::<3>(starts), bases);
+                let replicated = _mm256_shuffle_epi8(
+                    offset,
+                    _mm256_setr_epi32(
+                        0, 0x04040404, 0x08080808, 0x0c0c0c0c, 0, 0x04040404, 0x08080808,
+                        0x0c0c0c0c,
+                    ),
+                );
+                let bytes = _mm256_shuffle_epi8(
+                    window,
+                    _mm256_add_epi32(replicated, _mm256_set1_epi32(0x03020100)),
+                );
+                _mm256_srlv_epi32(bytes, _mm256_and_si256(starts, _mm256_set1_epi32(7)))
+            } else {
+                zero
+            };
             for i in 0..4 {
-                let offset = _mm256_min_epi32(_mm256_srli_epi32::<3>(starts), end);
-                // SAFETY: At each starting byte a four-byte window is readable,
-                // including the final artificial word. It covers up to 25 bits.
-                let window = unsafe { _mm256_i32gather_epi32::<1>(words.as_ptr().cast(), offset) };
-                let raw = _mm256_srlv_epi32(window, _mm256_and_si256(starts, _mm256_set1_epi32(7)));
+                let raw = if short { packed } else { window_at(starts) };
                 let leading = _mm256_srai_epi32::<31>(_mm256_sll_epi32(
                     info,
                     _mm_cvtsi32_si128(23 - i as i32),
@@ -239,7 +282,11 @@ unsafe fn decode_groups<T: Copy + Default, const PARTIAL: bool>(
                         ),
                     ),
                 );
-                starts = _mm256_add_epi32(starts, widths[i]);
+                if short {
+                    packed = _mm256_srlv_epi32(packed, widths[i]);
+                } else {
+                    starts = _mm256_add_epi32(starts, widths[i]);
+                }
             }
             let left = _mm256_insert_epi32::<0>(
                 _mm256_permutevar8x32_epi32(vn[3], _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6)),

@@ -192,7 +192,7 @@ pub(crate) struct MqDecoder<'a> {
     position: usize,
     current_byte: u8,
     a: u32,
-    c: u32,
+    c: u64,
     ct: i32,
     contexts: Contexts,
 }
@@ -205,7 +205,7 @@ impl<'a> MqDecoder<'a> {
             position: 1,
             current_byte,
             a: 0x8000,
-            c: u32::from(current_byte) << 16,
+            c: u64::from(current_byte) << 48,
             ct: 0,
             contexts: Contexts::default(),
         };
@@ -226,10 +226,11 @@ impl<'a> MqDecoder<'a> {
         let mps = state & 0x1_0000 != 0;
         let qe = state & 0xffff;
         let interval = self.a - qe;
-        let select_qe = (self.c >> 16) < qe;
+        let threshold = u64::from(qe) << 48;
+        let select_qe = self.c < threshold;
         self.a = if select_qe { qe } else { interval };
         if !select_qe {
-            self.c -= qe << 16;
+            self.c -= threshold;
             if interval >= 0x8000 {
                 return mps;
             }
@@ -270,15 +271,33 @@ impl<'a> MqDecoder<'a> {
     }
 
     fn byte_in(&mut self) {
+        // Without an FF prefix, four ordinary bytes can enter C together.
+        if self.current_byte != 0xff {
+            if let Some(bytes) = self
+                .data
+                .get(self.position..)
+                .and_then(|s| s.first_chunk::<4>())
+            {
+                let word = u32::from_be_bytes(*bytes);
+                let inverted = !word;
+                if inverted.wrapping_sub(0x0101_0101) & word & 0x8080_8080 == 0 {
+                    self.c += u64::from(word) << 16;
+                    self.position += 4;
+                    self.current_byte = bytes[3];
+                    self.ct = 32;
+                    return;
+                }
+            }
+        }
         let next = self.data.get(self.position).copied().unwrap_or(0xff);
         if self.current_byte == 0xff && next > 0x8f {
-            self.c += 0xff00;
+            self.c += 0xff00u64 << 32;
             self.ct = 8;
         } else {
             let stuffed = u32::from(self.current_byte == 0xff);
             self.position += 1;
             self.current_byte = next;
-            self.c += u32::from(next) << (8 + stuffed);
+            self.c += u64::from(next) << (40 + stuffed);
             self.ct = 8 - stuffed as i32;
         }
     }
@@ -332,6 +351,26 @@ mod tests {
         let _ = decoder.decode(CTX_UNIFORM);
         let mut decoder = MqDecoder::new(&[0xFF]);
         let _ = decoder.decode(CTX_ZC);
+    }
+
+    #[test]
+    fn four_byte_refills_match_bytewise_decoding_at_stuffing_and_markers() {
+        let data = [
+            0x21, 0x66, 0x48, 0x31, 0xe2, 0xff, 0x8f, 0x04, 0x81, 0x2a, 0x3c, 0x7d, 0xff, 0x00,
+            0xff, 0x90, 0x01,
+        ];
+        for end in 0..=data.len() {
+            let input = &data[..end];
+            let mut batch = MqDecoder::new(input);
+            let mut bytewise = MqDecoder::new(&input[..end.min(2)]);
+            for i in 0..256 {
+                // A decision shifts at most 15 bits. Three bytes suffice even
+                // with stuffing, and keep the four-byte refill disabled.
+                bytewise.data = &input[..end.min(bytewise.position + 3)];
+                let context = (i * 7) % CONTEXT_COUNT;
+                assert_eq!(batch.decode(context), bytewise.decode(context), "{end}/{i}");
+            }
+        }
     }
 
     #[test]

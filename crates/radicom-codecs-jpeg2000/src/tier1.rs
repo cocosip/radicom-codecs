@@ -713,6 +713,13 @@ impl Tier1Decoder {
             .zip(&mut self.data[first..end])
         {
             let significance = *flags as u32;
+            if !LAZY && (significance >> 15) & STRIPE_SIG == STRIPE_SIG {
+                for sample in column {
+                    let bit = mq.decode(CTX_MAG + 2);
+                    *sample += if (*sample < 0) ^ bit { half } else { -half };
+                }
+                continue;
+            }
             let mut candidates = significance & !(significance >> 14) & STRIPE_SIG;
             let refined = candidates << 15;
             while candidates != 0 {

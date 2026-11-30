@@ -161,12 +161,13 @@ pub(super) unsafe fn encode_rows(
 ) {
     // The input is already a tightly packed sign-magnitude block.
     unsafe {
-        encode_block_rows::<false>(
+        encode_block_rows::<false, false>(
             coefficients,
             width,
             coefficients.len() / width,
             width,
             0,
+            1.0,
             bit_plane,
             mel,
             vlc,
@@ -177,12 +178,13 @@ pub(super) unsafe fn encode_rows(
 
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn encode_block_rows<const REVERSIBLE: bool>(
+pub(super) unsafe fn encode_block_rows<const REVERSIBLE: bool, const QUANTIZE: bool>(
     coefficients: &[i32],
     width: usize,
     height: usize,
     stride: usize,
     align: u32,
+    delta_inv: f32,
     bit_plane: i32,
     mel: &mut MelWriter,
     vlc: &mut ReverseVlcWriter,
@@ -194,7 +196,15 @@ pub(super) unsafe fn encode_block_rows<const REVERSIBLE: bool>(
     let significant_mask = _mm256_set1_epi32(i32::MAX & (-1i32 << bit_plane));
     // At each quad boundary keep the larger of its two neighboring bottom exponents.
     let padded_quads = width.div_ceil(16) * 8;
-    let mut north = vec![0i32; padded_quads + 1];
+    // The encoder's standard 64-column block needs 33 boundary exponents.
+    let mut local = [0i32; 33];
+    let mut wide;
+    let north = if padded_quads < local.len() {
+        &mut local[..padded_quads + 1]
+    } else {
+        wide = vec![0; padded_quads + 1];
+        &mut wide[..]
+    };
     let mut any = zero;
     let align = _mm_cvtsi32_si128(align as i32);
     let sign = _mm256_set1_epi32(i32::MIN);
@@ -224,6 +234,13 @@ pub(super) unsafe fn encode_block_rows<const REVERSIBLE: bool>(
                     _mm256_or_si256(
                         _mm256_sll_epi32(_mm256_abs_epi32(value), align),
                         _mm256_and_si256(value, sign),
+                    )
+                })
+            } else if QUANTIZE {
+                [t0, b0, t1, b1].map(|word| {
+                    super::super::quant::quantize_lanes::<true>(
+                        _mm256_castsi256_ps(word),
+                        _mm256_set1_ps(delta_inv),
                     )
                 })
             } else {
@@ -262,6 +279,9 @@ pub(super) unsafe fn encode_block_rows<const REVERSIBLE: bool>(
                 left_rho = 0;
                 left_exp = 0;
                 continue;
+            }
+            if QUANTIZE {
+                any = one;
             }
             let mut exponents = [zero; 4];
             let mut codes = [zero; 4];
@@ -381,14 +401,9 @@ pub(super) unsafe fn encode_block_rows<const REVERSIBLE: bool>(
                         for (field, width) in fields.into_iter().zip(widths) {
                             ms.encode(lanes(field)[j], lanes(width)[j]);
                         }
-                    } else if lens[0][j] + lens[1][j] <= 32 {
-                        ms.encode(
-                            words[0][j] | words[1][j].wrapping_shl(lens[0][j]),
-                            lens[0][j] + lens[1][j],
-                        );
                     } else {
-                        ms.encode(words[0][j], lens[0][j]);
-                        ms.encode(words[1][j], lens[1][j]);
+                        let bits = u64::from(words[0][j]) | (u64::from(words[1][j]) << lens[0][j]);
+                        ms.encode_pair(bits, lens[0][j] + lens[1][j]);
                     }
                 }
             }

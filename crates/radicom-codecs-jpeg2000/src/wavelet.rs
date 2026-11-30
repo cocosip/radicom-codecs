@@ -257,6 +257,28 @@ unsafe fn forward_97_fused_row(src: &[f32], dst: &mut [f32], scale: f32) {
     let mut last_b = _mm256_set1_ps(first_b);
     let mut last_c = _mm256_setzero_ps();
     let mut i = 1usize;
+    // A constant border has identical lifting intermediates at each pair.
+    // Check complete groups bitwise before advancing the wavelet state.
+    if src.len() >= 128 && src[1..=2].iter().all(|v| v.to_bits() == src[0].to_bits()) {
+        let limit = src[0].to_bits();
+        let mut end = 0;
+        for group in src[2..].as_chunks::<32>().0 {
+            if !group.iter().all(|v| v.to_bits() == limit) {
+                break;
+            }
+            end += 16;
+        }
+        if end > 16 {
+            // The lookahead for the final group may be outside the prefix.
+            let pairs = end - 8;
+            let c = step(first_a, first_b, first_b, GAMMA);
+            let d = step(first_b, c, c, DELTA);
+            high[..pairs].fill(c * K as f32);
+            low[..pairs].fill(d * INV_K as f32);
+            last_c = _mm256_set1_ps(c);
+            i += pairs;
+        }
+    }
     while i + 8 < low.len() {
         // The extra even sample initializes the next prediction at this group's right edge.
         // SAFETY: i+8 < low.len() leaves at least 17 source samples at 2*i.

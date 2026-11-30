@@ -12,7 +12,7 @@ use crate::marker::{
 use crate::quantization::{bit_plane_depth, subband_index};
 use crate::wavelet;
 
-use super::cleanup::{encode_cleanup, CleanupDecoder};
+use super::cleanup::{encode_cleanup, CleanupDecoder, CleanupEncoder};
 use super::packet::{decode_ht_packet, encode_ht_packet};
 use super::quant::{
     cap_ccap, create_openjph_steps, create_quality_steps, decode_delta, irrev_delta_inv_f32, kmax,
@@ -27,8 +27,10 @@ const ICT_B: f32 = 0.114;
 const ICT_CB: f32 = (0.5f64 / (1.0 - ICT_B as f64)) as f32;
 const ICT_CR: f32 = (0.5f64 / (1.0 - ICT_R as f64)) as f32;
 
+mod reconstruction;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod rgb8;
+use reconstruction::{BandSample, Block};
 
 /// Encoder settings shared by the codestream and DICOM frame layers.
 pub(crate) struct EncodeOptions {
@@ -217,77 +219,6 @@ fn encode_planes(
         (steps, encoded, 2u8, GUARD_BITS)
     };
 
-    // OpenJPH's `set_tilepart_divisions(resolutions = true)` starts a new tile
-    // part at every resolution, so the tile data is collected per resolution.
-    let mut resolution_data: Vec<Vec<u8>> = Vec::with_capacity(levels as usize + 1);
-    let mut coefficients = Vec::new();
-    for resolution in 0..=levels {
-        let mut tile_data = Vec::new();
-        for (component_index, component) in components.iter_mut().enumerate() {
-            let precincts = component.precincts_including_empty(resolution);
-            let plane_width = component.width as usize;
-            for precinct in precincts {
-                if is_empty(component_index) {
-                    let bands = component
-                        .bands_mut(resolution, precinct)
-                        .ok_or_else(|| "missing precinct geometry".to_string())?;
-                    encode_ht_packet(bands, &mut tile_data);
-                    continue;
-                }
-                if reversible {
-                    let layout = wavelet::HtWaveletLayout::new(
-                        plane_width,
-                        component.height as usize,
-                        levels as u8,
-                    );
-                    let plane = std::mem::take(&mut component.coefficients);
-                    let bands = component
-                        .bands_mut(resolution, precinct)
-                        .ok_or_else(|| "missing precinct geometry".to_string())?;
-                    for band in bands.iter_mut() {
-                        let index = subband_index(resolution, band.orientation).max(0) as usize;
-                        let encoded = encoded_steps.get(index).copied().unwrap_or(0);
-                        let subband_bits = bit_plane_depth(encoded, guard_bits);
-                        let k_max = subband_bits.max(1);
-                        let missing = (k_max - 1).max(0) as u32;
-                        let shift = (31 - k_max).clamp(0, 30) as u32;
-                        let rows = layout.band_rows(resolution as u8, band.orientation);
-                        for block in band.code_blocks.iter_mut() {
-                            encode_block(block, &plane, &rows, missing, shift, &mut coefficients)?;
-                        }
-                    }
-                    encode_ht_packet(bands, &mut tile_data);
-                    component.coefficients = plane;
-                } else {
-                    let plane = irreversible_planes
-                        .get(component_index)
-                        .ok_or_else(|| "missing irreversible plane".to_string())?;
-                    let bands = component
-                        .bands_mut(resolution, precinct)
-                        .ok_or_else(|| "missing precinct geometry".to_string())?;
-                    for band in bands.iter_mut() {
-                        let index = subband_index(resolution, band.orientation).max(0) as usize;
-                        let encoded = encoded_steps.get(index).copied().unwrap_or(0);
-                        let k_max = kmax(encoded, guard_bits).max(1);
-                        let delta_inv = irrev_delta_inv_f32(encoded, band.orientation, k_max);
-                        let missing = (k_max - 1).max(0) as u32;
-                        for block in band.code_blocks.iter_mut() {
-                            encode_block_irreversible(
-                                block,
-                                plane,
-                                plane_width,
-                                missing,
-                                delta_inv,
-                                &mut coefficients,
-                            )?;
-                        }
-                    }
-                    encode_ht_packet(bands, &mut tile_data);
-                }
-            }
-        }
-        resolution_data.push(tile_data);
-    }
     let width = components[0].width;
     let height = components[0].height;
     let siz = Siz {
@@ -329,12 +260,7 @@ fn encode_planes(
         steps,
     };
     let cap = cap_ccap(&encoded_steps, levels as u8, reversible, guard_bits);
-    let tile_parts = resolution_data.len();
-    let tile_part_lengths: Vec<u32> = resolution_data
-        .iter()
-        .map(|data| (14 + data.len()) as u32)
-        .collect();
-
+    let tile_parts = levels as usize + 1;
     let mut output = Vec::new();
     write_soc(&mut output);
     siz.write(&mut output);
@@ -342,19 +268,107 @@ fn encode_planes(
     cod.write(&mut output);
     quant.write(&mut output);
     write_com(&mut output, "OpenJPH Ver 0.21.2.");
-    if options.insert_tlm {
-        write_tile_part_lengths(&mut output, &tile_part_lengths);
-    }
-    for (index, (data, &length)) in resolution_data.iter().zip(&tile_part_lengths).enumerate() {
-        let sot = Sot {
+    // The first Ptlm starts after the marker, Ltlm, Ztlm, Stlm and Ttlm.
+    let tlm_lengths = options.insert_tlm.then(|| {
+        let first_length = output.len() + 8;
+        write_tile_part_lengths(&mut output, &[0; 33][..tile_parts]);
+        first_length
+    });
+
+    // OpenJPH's `set_tilepart_divisions(resolutions = true)` starts a new tile
+    // part at every resolution, so the tile data is collected per resolution.
+    let mut coefficients = Vec::new();
+    let mut encoder = CleanupEncoder::default();
+    for resolution in 0..=levels {
+        let start = output.len();
+        Sot {
             tile: 0,
-            length,
-            part: index as u8,
+            length: 0,
+            part: resolution as u8,
             parts: tile_parts as u8,
-        };
-        sot.write(&mut output);
+        }
+        .write(&mut output);
         write_sod(&mut output);
-        output.extend_from_slice(data);
+        for (component_index, component) in components.iter_mut().enumerate() {
+            let precincts = component.precincts_including_empty(resolution);
+            let plane_width = component.width as usize;
+            for precinct in precincts {
+                if is_empty(component_index) {
+                    let bands = component
+                        .bands_mut(resolution, precinct)
+                        .ok_or_else(|| "missing precinct geometry".to_string())?;
+                    encode_ht_packet(bands, &mut output);
+                    continue;
+                }
+                if reversible {
+                    let layout = wavelet::HtWaveletLayout::new(
+                        plane_width,
+                        component.height as usize,
+                        levels as u8,
+                    );
+                    let plane = std::mem::take(&mut component.coefficients);
+                    let bands = component
+                        .bands_mut(resolution, precinct)
+                        .ok_or_else(|| "missing precinct geometry".to_string())?;
+                    for band in bands.iter_mut() {
+                        let index = subband_index(resolution, band.orientation).max(0) as usize;
+                        let encoded = encoded_steps.get(index).copied().unwrap_or(0);
+                        let subband_bits = bit_plane_depth(encoded, guard_bits);
+                        let k_max = subband_bits.max(1);
+                        let missing = (k_max - 1).max(0) as u32;
+                        let shift = (31 - k_max).clamp(0, 30) as u32;
+                        let rows = layout.band_rows(resolution as u8, band.orientation);
+                        for block in band.code_blocks.iter_mut() {
+                            encode_block(
+                                block,
+                                &plane,
+                                &rows,
+                                missing,
+                                shift,
+                                &mut coefficients,
+                                &mut encoder,
+                            )?;
+                        }
+                    }
+                    encode_ht_packet(bands, &mut output);
+                    component.coefficients = plane;
+                } else {
+                    let plane = irreversible_planes
+                        .get(component_index)
+                        .ok_or_else(|| "missing irreversible plane".to_string())?;
+                    let bands = component
+                        .bands_mut(resolution, precinct)
+                        .ok_or_else(|| "missing precinct geometry".to_string())?;
+                    for band in bands.iter_mut() {
+                        let index = subband_index(resolution, band.orientation).max(0) as usize;
+                        let encoded = encoded_steps.get(index).copied().unwrap_or(0);
+                        let k_max = kmax(encoded, guard_bits).max(1);
+                        let delta_inv = irrev_delta_inv_f32(encoded, band.orientation, k_max);
+                        let missing = (k_max - 1).max(0) as u32;
+                        for block in band.code_blocks.iter_mut() {
+                            encode_block_irreversible(
+                                block,
+                                plane,
+                                plane_width,
+                                missing,
+                                delta_inv,
+                                &mut coefficients,
+                                &mut encoder,
+                            )?;
+                        }
+                    }
+                    encode_ht_packet(bands, &mut output);
+                }
+            }
+        }
+        let length = u32::try_from(output.len() - start)
+            .map_err(|_| "HTJ2K tile part exceeds its 32-bit length")?
+            .to_be_bytes();
+        output[start + 6..start + 10].copy_from_slice(&length);
+        if let Some(first_length) = tlm_lengths {
+            let offset = first_length + 6 * resolution as usize;
+            output[offset..offset + 4].copy_from_slice(&length);
+        }
     }
     write_eoc(&mut output);
     Ok(output)
@@ -430,6 +444,7 @@ fn encode_block_irreversible(
     missing: u32,
     delta_inv: f32,
     coefficients: &mut Vec<i32>,
+    encoder: &mut CleanupEncoder,
 ) -> Result<(), String> {
     let width = block.width.max(0) as usize;
     let height = block.height.max(0) as usize;
@@ -455,6 +470,22 @@ fn encode_block_irreversible(
         } {
             return Ok(());
         }
+        if missing < 30 {
+            if let Some(data) = super::cleanup::encode_quantized_plane(
+                encoder,
+                &plane[start..],
+                width,
+                height,
+                plane_width,
+                delta_inv,
+                missing,
+            ) {
+                block.data = data;
+                block.total_passes = 1;
+                block.zero_bitplanes = missing as u8;
+            }
+            return Ok(());
+        }
     }
     coefficients.resize(width * height, 0);
     for (y, row) in coefficients.chunks_exact_mut(width).enumerate() {
@@ -464,7 +495,7 @@ fn encode_block_irreversible(
     if irreversible_block_is_empty(coefficients, missing) {
         return Ok(());
     }
-    block.data = encode_cleanup(coefficients, width, height, missing)?;
+    block.data = encode_cleanup(encoder, coefficients, width, height, missing)?;
     block.total_passes = 1;
     block.zero_bitplanes = missing.min(255) as u8;
     Ok(())
@@ -486,6 +517,7 @@ fn encode_block(
     missing: u32,
     shift: u32,
     coefficients: &mut Vec<i32>,
+    encoder: &mut CleanupEncoder,
 ) -> Result<(), String> {
     let width = block.width.max(0) as usize;
     let height = block.height.max(0) as usize;
@@ -499,7 +531,15 @@ fn encode_block(
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if width >= 16 && missing < 30 && wavelet::avx2_available() {
+        if plane[start..]
+            .chunks(stride)
+            .take(height)
+            .all(|row| row[..width].iter().fold(0, |bits, &value| bits | value) == 0)
+        {
+            return Ok(());
+        }
         if let Some(data) = super::cleanup::encode_reversible_plane(
+            encoder,
             &plane[start..],
             width,
             height,
@@ -526,7 +566,7 @@ fn encode_block(
     if !any {
         return Ok(());
     }
-    block.data = encode_cleanup(coefficients, width, height, missing)?;
+    block.data = encode_cleanup(encoder, coefficients, width, height, missing)?;
     block.total_passes = 1;
     block.zero_bitplanes = missing.min(255) as u8;
     Ok(())
@@ -538,7 +578,7 @@ pub(crate) fn decode(
     data: &[u8],
     expected_progression: Option<u8>,
 ) -> Result<Vec<Component>, String> {
-    Ok(decode_planes(data, expected_progression, false)?.into_samples())
+    Ok(decode_planes(data, expected_progression, false, None)?.into_samples())
 }
 
 pub(crate) struct ReconstructedPlanes {
@@ -551,7 +591,8 @@ pub(crate) struct ReconstructedPlanes {
 pub(crate) fn decode_planes(
     data: &[u8],
     expected_progression: Option<u8>,
-    defer_packed8: bool,
+    defer_packing: bool,
+    destination: Option<(&crate::frame::Layout, &mut Vec<Vec<u8>>)>,
 ) -> Result<ReconstructedPlanes, String> {
     let (header, mut offset) = MainHeader::parse(data)?;
     if header.cod.style.style & 0x40 == 0 {
@@ -633,6 +674,32 @@ pub(crate) fn decode_planes(
     let area = crate::geometry::checked_total(width, height, header.siz.comps.len())? as usize;
     let levels = i32::from(header.cod.style.decompositions);
     let (code_block_width, code_block_height) = header.cod.style.code_block_size()?;
+    // A single implicit precinct supplies all three detail bands together.
+    // Keep the low-pass plane compact when the full plane exceeds the cache.
+    let striped_rgb = reversible
+        && header.siz.comps.len() == 3
+        && header
+            .siz
+            .comps
+            .iter()
+            .all(|c| c.precision() == 8 && !c.signed())
+        && destination
+            .as_ref()
+            .is_some_and(|(layout, _)| layout.components == 3);
+    let striped = destination.is_some()
+        && ((header.siz.comps.len() == 1 && header.cod.mct == 0) || striped_rgb)
+        && (1..=16).contains(&levels)
+        && (64..=32768).contains(&width)
+        && height <= 32768
+        && height > 2 * u64::from(code_block_height)
+        && area >= 256 * 1024
+        && wavelet::avx2_available();
+    let (plane_width, plane_height, plane_levels) = if striped {
+        (width.div_ceil(2), height.div_ceil(2), levels - 1)
+    } else {
+        (width, height, levels)
+    };
+    let plane_area = (plane_width * plane_height) as usize;
     let mut components = Vec::with_capacity(header.siz.comps.len());
     for (index, comp) in header.siz.comps.iter().enumerate() {
         if comp.xrsiz != 1 || comp.yrsiz != 1 {
@@ -648,7 +715,7 @@ pub(crate) fn decode_planes(
             comp.precision(),
             comp.signed(),
             if reversible {
-                vec![0; area]
+                vec![0; plane_area]
             } else {
                 Vec::new()
             },
@@ -657,8 +724,7 @@ pub(crate) fn decode_planes(
         components.push(component);
     }
 
-    let mut tile_data = Vec::new();
-    let mut tile_parts = 0usize;
+    let mut tile_parts = Vec::new();
     loop {
         if offset + 2 > data.len() {
             return Err("truncated HTJ2K codestream before SOT".into());
@@ -707,31 +773,109 @@ pub(crate) fn decode_planes(
         if end > data.len() || end < offset {
             return Err("tile-part extends past the codestream".into());
         }
-        tile_parts += 1;
-        tile_data.extend_from_slice(&data[offset..end]);
+        tile_parts.push(&data[offset..end]);
         offset = end;
     }
     // Older fo-dicom HTJ2K files can contain unused buffer capacity after EOC.
     // The marker loop requires EOC at a validated tile-part boundary.
-    if tile_parts == 0 {
+    if tile_parts.is_empty() {
         return Err("codestream has no tile-part".into());
     }
 
-    let synthesis = wavelet::HtWaveletLayout::new(width as usize, height as usize, levels as u8);
-    let mut packet_offset = 0usize;
+    let synthesis = wavelet::HtWaveletLayout::new(
+        plane_width as usize,
+        plane_height as usize,
+        plane_levels as u8,
+    );
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let mut destination = destination;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let mut rgb_channels = Vec::new();
+    let mut parts = tile_parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .peekable();
+    let mut tile_data = parts.next().unwrap_or_default();
+    let joined = std::cell::OnceCell::new();
     let mut cleanup = CleanupDecoder::default();
     for resolution in 0..=levels {
         for component in components.iter_mut() {
             let precincts = component.precincts_including_empty(resolution);
             for precinct in precincts {
-                let (consumed, decoded) = decode_ht_packet(
-                    &tile_data[packet_offset..],
-                    component.bands(resolution, precinct),
-                )?;
-                packet_offset += consumed;
-                let mut decoded = decoded.into_iter().peekable();
-
+                if tile_data.is_empty() {
+                    tile_data = parts.next().unwrap_or_default();
+                }
+                let bands = component.bands(resolution, precinct);
+                let (consumed, decoded) = match decode_ht_packet(tile_data, bands) {
+                    // Preserve decoding of older streams that split a packet across
+                    // tile parts. Ordinary packets borrow their payload directly.
+                    Err(_) if parts.peek().is_some() => {
+                        tile_data = joined.get_or_init(|| {
+                            std::iter::once(tile_data)
+                                .chain(parts.by_ref())
+                                .collect::<Vec<_>>()
+                                .concat()
+                        });
+                        decode_ht_packet(tile_data, bands)?
+                    }
+                    result => result?,
+                };
+                tile_data = &tile_data[consumed..];
                 let quant = header.quantization(component.index);
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                if striped && resolution == levels {
+                    let (layout, bytes) = destination
+                        .as_mut()
+                        .ok_or("missing HTJ2K stripe destination")?;
+                    if striped_rgb {
+                        if component.width as usize != layout.width
+                            || component.height as usize != layout.height
+                        {
+                            return Err("codestream layout does not match destination".into());
+                        }
+                    } else {
+                        crate::frame::validate_components(std::slice::from_ref(component), layout)?;
+                    }
+                    if reversible {
+                        let mut low = std::mem::take(&mut component.coefficients);
+                        synthesis.inverse_53(&mut low, false)?;
+                        let stripes = reconstruction::Stripes::new(
+                            component,
+                            decoded,
+                            quant,
+                            low,
+                            code_block_height as usize,
+                            layout,
+                        );
+                        if striped_rgb {
+                            rgb_channels.push(stripes);
+                        } else {
+                            stripes.write_mono(layout, component.precision, &mut cleanup, bytes)?;
+                        }
+                    } else {
+                        let mut low = component
+                            .irreversible
+                            .take()
+                            .ok_or("missing irreversible plane")?;
+                        synthesis.inverse_97(&mut low)?;
+                        reconstruction::Stripes::new(
+                            component,
+                            decoded,
+                            quant,
+                            low,
+                            code_block_height as usize,
+                            layout,
+                        )
+                        .write_mono(
+                            layout,
+                            component.precision,
+                            &mut cleanup,
+                            bytes,
+                        )?;
+                    }
+                    continue;
+                }
+                let mut decoded = decoded.into_iter().peekable();
                 if reversible {
                     let mut plane = std::mem::take(&mut component.coefficients);
                     for band in component.bands(resolution, precinct) {
@@ -741,58 +885,27 @@ pub(crate) fn decode_planes(
                             mantissa: 0,
                         });
                         let encoded = (u16::from(step.exponent) << 11) | (step.mantissa & 0x07FF);
-                        let subband_bits = bit_plane_depth(encoded, quant.guard_bits).max(1);
-                        let shift = (31 - subband_bits).clamp(0, 30) as u32;
+                        let shift = i32::scale(encoded, quant.guard_bits, band.orientation);
                         let rows = synthesis.band_rows(resolution as u8, band.orientation);
                         for block in &band.code_blocks {
                             let item = match decoded.next_if(|item| item.index == block.index) {
                                 Some(item) => item,
                                 None => continue,
                             };
-                            let width = block.width.max(0) as usize;
-                            let height = block.height.max(0) as usize;
-                            if width == 0 || height == 0 {
-                                continue;
-                            }
                             let (start, stride) = rows.block(block.x0 as usize, block.y0 as usize);
-                            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                            {
-                                let output = super::cleanup::BlockOutput::Shifted(
-                                    &mut plane[start..],
-                                    shift,
-                                );
-                                if cleanup.decode_into(
-                                    item.data,
-                                    width,
-                                    height,
-                                    u32::from(item.zero_bitplanes),
-                                    output,
-                                    stride,
-                                )? {
-                                    continue;
-                                }
-                            }
-                            let sign_magnitude = cleanup.decode(
-                                item.data,
-                                width,
-                                height,
-                                u32::from(item.zero_bitplanes),
+                            Block::new(block, item, shift).decode(
+                                &mut plane[start..],
+                                stride,
+                                &mut cleanup,
                             )?;
-                            for (y, row) in sign_magnitude.chunks_exact(width).enumerate() {
-                                let start = start + y * stride;
-                                for (out, &bits) in plane[start..start + width].iter_mut().zip(row)
-                                {
-                                    let value = (bits & i32::MAX) >> shift;
-                                    *out = if bits < 0 { -value } else { value };
-                                }
-                            }
                         }
                     }
                     component.coefficients = plane;
                 } else {
-                    let mut plane = component.irreversible.take().unwrap_or_else(|| {
-                        vec![0.0; (component.width * component.height) as usize]
-                    });
+                    let mut plane = component
+                        .irreversible
+                        .take()
+                        .unwrap_or_else(|| vec![0.0; plane_area]);
                     for band in component.bands(resolution, precinct) {
                         let index = subband_index(resolution, band.orientation).max(0) as usize;
                         let step = quant.step(index).unwrap_or(QStep {
@@ -800,51 +913,19 @@ pub(crate) fn decode_planes(
                             mantissa: 0,
                         });
                         let encoded = (u16::from(step.exponent) << 11) | (step.mantissa & 0x07FF);
-                        let k_max = kmax(encoded, quant.guard_bits).max(1);
-                        let delta = decode_delta(encoded, band.orientation, k_max);
+                        let delta = f32::scale(encoded, quant.guard_bits, band.orientation);
                         let rows = synthesis.band_rows(resolution as u8, band.orientation);
                         for block in &band.code_blocks {
                             let item = match decoded.next_if(|item| item.index == block.index) {
                                 Some(item) => item,
                                 None => continue,
                             };
-                            let width = block.width.max(0) as usize;
-                            let height = block.height.max(0) as usize;
-                            if width == 0 || height == 0 {
-                                continue;
-                            }
                             let (start, stride) = rows.block(block.x0 as usize, block.y0 as usize);
-                            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                            {
-                                let output = super::cleanup::BlockOutput::Dequantized(
-                                    &mut plane[start..],
-                                    delta,
-                                );
-                                if cleanup.decode_into(
-                                    item.data,
-                                    width,
-                                    height,
-                                    u32::from(item.zero_bitplanes),
-                                    output,
-                                    stride,
-                                )? {
-                                    continue;
-                                }
-                            }
-                            let sign_magnitude = cleanup.decode(
-                                item.data,
-                                width,
-                                height,
-                                u32::from(item.zero_bitplanes),
+                            Block::new(block, item, delta).decode(
+                                &mut plane[start..],
+                                stride,
+                                &mut cleanup,
                             )?;
-                            for (y, row) in sign_magnitude.chunks_exact(width).enumerate() {
-                                let start = start + y * stride;
-                                for (out, &bits) in plane[start..start + width].iter_mut().zip(row)
-                                {
-                                    let value = (bits & 0x7FFF_FFFF) as f32 * delta;
-                                    *out = if bits < 0 { -value } else { value };
-                                }
-                            }
                         }
                     }
                     component.irreversible = Some(plane);
@@ -852,17 +933,38 @@ pub(crate) fn decode_planes(
             }
         }
     }
-    if packet_offset != tile_data.len() {
+    if !tile_data.is_empty() || parts.next().is_some() {
         return Err("HTJ2K tile data has trailing bytes".into());
     }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if striped && striped_rgb {
+        let (layout, bytes) = destination.ok_or("missing HTJ2K stripe destination")?;
+        crate::frame::validate_components(&components, layout)?;
+        let mut rgb = Vec::new();
+        reconstruction::write_rgb(
+            rgb_channels
+                .try_into()
+                .map_err(|_| "missing HTJ2K RGB stripe")?,
+            layout,
+            &mut cleanup,
+            header.cod.mct != 0,
+            &mut rgb,
+        )?;
+        bytes.push(rgb);
+    }
 
-    let deferred_last_53 = defer_packed8
+    let deferred_last_53 = defer_packing
         && reversible
         && synthesis.can_defer_last_53()
-        && matches!(components.len(), 1 | 3)
-        && components.iter().all(|c| c.precision == 8 && !c.signed);
+        && match components.len() {
+            1 => header.cod.mct == 0,
+            3 => components.iter().all(|c| c.precision == 8 && !c.signed),
+            _ => false,
+        };
     for component in components.iter_mut() {
-        if reversible {
+        if striped {
+            continue;
+        } else if reversible {
             synthesis.inverse_53(&mut component.coefficients, deferred_last_53)?;
             component.samples = std::mem::take(&mut component.coefficients);
         } else {
@@ -1084,6 +1186,35 @@ mod tests {
         let decoded = decode(&encoded, None).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].samples, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn split_tile_part_payload_preserves_packet_bytes() {
+        let samples: Vec<_> = (0..64).map(|i| i - 32).collect();
+        let mut components = build_components(vec![samples.clone()], 8, 8, 8, false, 0).unwrap();
+        let opts = options(&components, true);
+        let encoded = encode(&mut components, &opts).unwrap();
+        let (_, start) = MainHeader::parse(&encoded).unwrap();
+        let payload = &encoded[start + 14..encoded.len() - 2];
+        for split in 0..=payload.len() {
+            let mut stream = encoded[..start].to_vec();
+            for (part, bytes) in [&payload[..split], &payload[split..]]
+                .into_iter()
+                .enumerate()
+            {
+                Sot {
+                    tile: 0,
+                    length: 14 + bytes.len() as u32,
+                    part: part as u8,
+                    parts: 2,
+                }
+                .write(&mut stream);
+                write_sod(&mut stream);
+                stream.extend_from_slice(bytes);
+            }
+            write_eoc(&mut stream);
+            assert_eq!(decode(&stream, None).unwrap()[0].samples, samples);
+        }
     }
 
     #[test]

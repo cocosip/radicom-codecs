@@ -12,7 +12,7 @@ use crate::htj2k::codestream as ht_codestream;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[path = "frame/ht_rgb8.rs"]
-mod ht_rgb8;
+pub(crate) mod ht_rgb8;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Layout {
@@ -695,7 +695,7 @@ fn align_precision(components: &mut [Component], layout: &Layout) -> Result<(), 
 /// Every component (not just the first) must agree, because SIZ carries
 /// per-component precision/signedness and a mismatch would otherwise decode
 /// into corrupted or clamped samples.
-fn validate_components(components: &[Component], layout: &Layout) -> Result<(), String> {
+pub(crate) fn validate_components(components: &[Component], layout: &Layout) -> Result<(), String> {
     if components.len() != layout.components as usize {
         return Err("codestream component count does not match destination".into());
     }
@@ -712,12 +712,28 @@ fn validate_components(components: &[Component], layout: &Layout) -> Result<(), 
     Ok(())
 }
 
-pub(crate) fn decode_ht(
+#[cfg(test)]
+fn decode_ht(
     layout: &Layout,
     data: &[u8],
     expected_progression: Option<u8>,
     source_ybr_full: bool,
 ) -> Result<Vec<u8>, String> {
+    let frame = decode_ht_buffer(layout, data, expected_progression, source_ybr_full)?;
+    frame
+        .data()
+        .map(|data| data.into_owned())
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn decode_ht_buffer(
+    layout: &Layout,
+    data: &[u8],
+    expected_progression: Option<u8>,
+    source_ybr_full: bool,
+) -> Result<radicom::model::buffer::SharedBuffer, String> {
+    use radicom::model::buffer::{CompositeBuffer, MemoryBuffer, SharedBuffer};
+    use std::sync::Arc;
     let pixels = layout.width * layout.height;
     let packed_rgb8 = matches!(layout.pi, PhotometricInterpretation::Rgb)
         && layout.bits_allocated == 8
@@ -729,18 +745,38 @@ pub(crate) fn decode_ht(
         && pixels >= 8
         && pixels.checked_mul(3) == Some(layout.frame_len)
         && crate::wavelet::avx2_available();
-    let packed_mono8 = layout.components == 1
-        && layout.bits_allocated == 8
-        && layout.bits_stored == 8
-        && !layout.signed
-        && crate::wavelet::avx2_available();
+    let packed_mono = layout.components == 1 && crate::wavelet::avx2_available();
+    let mut parts = Vec::new();
     let planes = ht_codestream::decode_planes(
         data,
         expected_progression,
-        (packed_rgb8 || packed_mono8) && !source_ybr_full,
+        (packed_rgb8 || packed_mono) && !source_ybr_full,
+        ((packed_mono || packed_rgb8) && !source_ybr_full).then_some((layout, &mut parts)),
     )?;
     let convert_ybr = source_ybr_full && !planes.mct;
     validate_components(&planes.components, layout)?;
+    let buffer = |bytes: Vec<u8>| -> SharedBuffer { Arc::new(MemoryBuffer::from(bytes)) };
+    match parts.len() {
+        0 => Ok(buffer(pack_ht_frame(
+            layout,
+            planes,
+            convert_ybr,
+            packed_rgb8,
+        )?)),
+        1 => Ok(buffer(parts.pop().unwrap())),
+        _ => Ok(Arc::new(CompositeBuffer::new(
+            parts.into_iter().map(buffer).collect(),
+        ))),
+    }
+}
+
+fn pack_ht_frame(
+    layout: &Layout,
+    planes: ht_codestream::ReconstructedPlanes,
+    convert_ybr: bool,
+    packed_rgb8: bool,
+) -> Result<Vec<u8>, String> {
+    let pixels = layout.width * layout.height;
     if !convert_ybr && !planes.mct {
         if let [component] = planes.components.as_slice() {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -749,17 +785,27 @@ pub(crate) fn decode_ht(
                     if component.samples.len() != pixels {
                         return Err("decoded sample count mismatch".into());
                     }
-                    let mut output = Vec::with_capacity(pixels);
-                    // SAFETY: AVX2 and the complete unsigned 8-bit plane were checked.
+                    let mut output = Vec::with_capacity(layout.frame_len);
+                    let mut result = Ok(());
+                    // SAFETY: AVX2 and the complete component plane were checked.
                     unsafe {
                         ht_rgb8::synthesize_last_53(
                             [component.samples.as_slice()],
                             layout.width,
                             layout.height,
-                            |[row], count| append_mono_bytes(&row[..count], false, &mut output),
+                            |[row], count| {
+                                if result.is_ok() {
+                                    result = append_mono_integer(
+                                        layout,
+                                        component.precision,
+                                        &row[..count],
+                                        &mut output,
+                                    );
+                                }
+                            },
                         );
                     }
-                    return Ok(output);
+                    return result.map(|()| output);
                 }
                 // SAFETY: AVX2 is available and the component matches the validated layout.
                 return unsafe { pack_mono_integer(layout, component) };
@@ -791,6 +837,19 @@ pub(crate) fn decode_ht(
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn pack_mono_float_avx2(layout: &Layout, plane: &[f32], precision: u8) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(layout.frame_len);
+    unsafe { append_mono_float(layout, plane, precision, &mut bytes) };
+    bytes
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn append_mono_float(
+    layout: &Layout,
+    plane: &[f32],
+    precision: u8,
+    bytes: &mut Vec<u8>,
+) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
@@ -821,7 +880,6 @@ unsafe fn pack_mono_float_avx2(layout: &Layout, plane: &[f32], precision: u8) ->
             _mm_packus_epi32(lo, hi)
         }
     };
-    let mut bytes = Vec::with_capacity(layout.frame_len);
     let (groups, tail) = plane.as_chunks::<8>();
     if layout.bits_allocated == 8 {
         for group in groups {
@@ -851,7 +909,6 @@ unsafe fn pack_mono_float_avx2(layout: &Layout, plane: &[f32], precision: u8) ->
             bytes.extend_from_slice(&native.to_le_bytes());
         }
     }
-    bytes
 }
 
 pub(crate) fn decode(
@@ -937,31 +994,44 @@ pub(crate) fn update_decoded_color_metadata(dst: &mut PixelData<'_>, layout: &La
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn pack_mono_integer(layout: &Layout, component: &Component) -> Result<Vec<u8>, String> {
+    if component.samples.len() != layout.width * layout.height {
+        return Err("decoded sample count mismatch".into());
+    }
+    let mut output = Vec::with_capacity(layout.frame_len);
+    unsafe { append_mono_integer(layout, component.precision, &component.samples, &mut output)? };
+    Ok(output)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn append_mono_integer(
+    layout: &Layout,
+    precision: u8,
+    samples: &[i32],
+    output: &mut Vec<u8>,
+) -> Result<(), String> {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
-    let samples = &component.samples;
-    if samples.len() != layout.width * layout.height {
-        return Err("decoded sample count mismatch".into());
-    }
-    if layout.bits_allocated == 8 && layout.bits_stored == 8 && component.precision == 8 {
-        // SAFETY: The caller checked AVX2 and the sample count matches the frame.
-        return Ok(unsafe { pack_mono_bytes(samples, layout.signed) });
+    if layout.bits_allocated == 8 && layout.bits_stored == 8 && precision == 8 {
+        unsafe { append_mono_bytes(samples, layout.signed, output) };
+        return Ok(());
     }
     let center = 1 << (layout.bits_stored - 1);
     let shift = if layout.signed {
         0
     } else {
-        1 << (component.precision - 1)
+        1 << (precision - 1)
     };
     let low = if layout.signed { -center } else { -shift };
     let high = low + 2 * center - 1;
-    let strict = component.precision != layout.bits_stored;
+    let strict = precision != layout.bits_stored;
     let mut invalid = _mm256_setzero_si256();
-    let mut output = Vec::<u8>::with_capacity(layout.frame_len);
     let (groups, tail) = samples.as_chunks::<16>();
     let bytes = usize::from(layout.bits_allocated / 8);
+    let start = output.len();
+    output.reserve(samples.len() * bytes);
     let lower = _mm256_set1_epi32(low);
     let upper = _mm256_set1_epi32(high);
     let shift_vec = _mm256_set1_epi32(shift);
@@ -989,7 +1059,7 @@ unsafe fn pack_mono_integer(layout: &Layout, component: &Component) -> Result<Ve
         };
         let words = _mm256_permute4x64_epi64::<0xd8>(lanes);
         // Each group initializes 16 or 32 bytes inside the output allocation.
-        let dest = unsafe { output.as_mut_ptr().add(i * 16 * bytes) };
+        let dest = unsafe { output.as_mut_ptr().add(start + i * 16 * bytes) };
         if bytes == 1 {
             let a = _mm256_castsi256_si128(words);
             let b = _mm256_extracti128_si256::<1>(words);
@@ -1007,7 +1077,7 @@ unsafe fn pack_mono_integer(layout: &Layout, component: &Component) -> Result<Ve
         return Err("codestream samples do not fit the destination Bits Stored".into());
     }
     // All complete groups were initialized by the vector stores.
-    unsafe { output.set_len(groups.len() * 16 * bytes) };
+    unsafe { output.set_len(start + groups.len() * 16 * bytes) };
     for &sample in tail {
         let bounded = sample.clamp(low, high);
         if strict && bounded != sample {
@@ -1016,16 +1086,7 @@ unsafe fn pack_mono_integer(layout: &Layout, component: &Component) -> Result<Ve
         let native = ((bounded + shift) as u16).to_le_bytes();
         output.extend_from_slice(&native[..bytes]);
     }
-    Ok(output)
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn pack_mono_bytes(samples: &[i32], signed: bool) -> Vec<u8> {
-    let mut output = Vec::with_capacity(samples.len());
-    // SAFETY: AVX2 is required by the caller.
-    unsafe { append_mono_bytes(samples, signed, &mut output) };
-    output
+    Ok(())
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1285,6 +1346,46 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn ht_mono_stripes_match_full_plane_at_internal_and_bottom_edges() {
+        if !crate::wavelet::avx2_available() {
+            return;
+        }
+        for (width, height) in [(512, 512), (513, 513)] {
+            let layout = Layout {
+                width,
+                height,
+                frame_len: width * height,
+                ..mono8()
+            };
+            let raw: Vec<_> = (0..layout.frame_len)
+                .map(|i| (i * 13 + (i / width) * 17 + i / 11) as u8)
+                .collect();
+            for reversible in [true, false] {
+                let options = ht_codestream::EncodeOptions {
+                    progression: 2,
+                    reversible,
+                    levels: 3,
+                    mct: false,
+                    quality: 0,
+                    insert_tlm: true,
+                };
+                let encoded = encode_ht(&layout, &raw, &options).unwrap();
+                let full = ht_codestream::decode(&encoded, Some(2)).unwrap();
+                let expected = pack_decoded(&layout, full, false).unwrap();
+                let actual = decode_ht(&layout, &encoded, Some(2), false).unwrap();
+                assert!(
+                    actual == expected,
+                    "{width}x{height}, reversible={reversible}"
+                );
+                if reversible {
+                    assert!(actual == raw);
+                }
+            }
+        }
+    }
+
     #[test]
     fn ht_8_bit_buffered_inverse_preserves_both_vertical_edges() {
         for (width, height) in [(32, 2), (33, 3), (47, 6), (48, 7)] {
@@ -1321,6 +1422,37 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn ht_rgb_stripes_reconstruct_chroma_at_the_last_row() {
+        let width = 513;
+        let height = 513;
+        let layout = Layout {
+            width,
+            height,
+            frame_len: 3 * width * height,
+            components: 3,
+            pi: PhotometricInterpretation::Rgb,
+            ..mono8()
+        };
+        let raw: Vec<_> = (0..layout.frame_len)
+            .map(|i| (i * 11 + i / (3 * width) + i % 17) as u8)
+            .collect();
+        for mct in [false, true] {
+            let options = ht_codestream::EncodeOptions {
+                progression: 2,
+                reversible: true,
+                levels: 3,
+                mct,
+                quality: 0,
+                insert_tlm: true,
+            };
+            let stream = encode_ht(&layout, &raw, &options).unwrap();
+            let decoded = decode_ht(&layout, &stream, Some(2), false).unwrap();
+            assert!(decoded == raw, "mct={mct}");
         }
     }
 

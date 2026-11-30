@@ -242,10 +242,11 @@ correctness and performance.
 
 ## Windows JPEG 2000 and HTJ2K Validation
 
-The 2026-11-29 Windows x86-64 run used an Intel Core i5-9400, Rust 1.99.1,
-and fo-dicom.Codecs revision `d026cecda31d5c0946e40e3ae4a4919a06260a66`
-with OpenJPEG 2.5.4 and OpenJPH 0.21.2. Extraction produced 306 frames from
-174 of 175 files. One RLE color file lacked Planar Configuration.
+The 2026-11-29 Windows x86-64 run recorded an Intel Core i5-9400, Rust
+1.99.1, fo-dicom.Codecs revision `d026cec`, OpenJPEG 2.5.4, and OpenJPH
+0.21.2. The earlier native build provenance needs verification because
+`d026cec` vendors OpenJPH 0.32.0. Extraction produced 306 frames from 174
+of 175 files. One RLE color file lacked Planar Configuration.
 
 - The JPEG 2000 public comparison covered 555 configurations. Rust produced
   the OpenJPEG codestream byte for byte with AVX2 enabled and disabled. Each
@@ -582,8 +583,8 @@ time by 2.8% and 3.3% for the Lossless and Lossless RPCL codestreams of
 
 #### Accepted Windows HTJ2K frame timings
 
-The 2026-11-30 Windows x86-64 run used OpenJPH 0.21.2 and the same
-fo-dicom.Codecs revision and corpus. It timed 491 encodes through the native
+The 2026-11-30 Windows x86-64 timing run recorded the same reference versions
+and corpus. It timed 491 encodes through the native
 bridge and 360 through the equal-precision adapter. All 851 shared-stream
 decodes used the native bridge. The ratios include valid initial and repeat
 rounds. Eight distinct decode inputs needed two additional batches with
@@ -615,6 +616,376 @@ pixels and metadata before and after trimming. Each signed 8-bit test stream
 originally had one zero alignment byte. Appending 65,536 bytes after EOC
 preserved both the pixels and the signed-sample differences. All 851 current
 outputs from each encoder contained at most one zero alignment byte after EOC.
+
+#### HTJ2K codestream and pixel differences on the expanded corpus
+
+The 2026-11-30 diagnostic run used Rust commit `a147eb5` and a fresh Windows
+x64 build of fo-dicom.Codecs `d026cec` (tag `6.1.1`). The vendored OpenJPH for
+that checkout is 0.32.0. The 0.21.2 version string seen in historical streams
+also appears in a COM marker emitted by the Rust encoder. Use the native
+source revision and build provenance to identify the reference library.
+
+Pixel Data extraction processed 134 files from the project reference corpora
+and the extension directory. It produced 413 frames from 101 files, including
+all 78 frames from the 18 extension files. The extraction log accounts for
+the remaining 33 fixtures, including 24 without Pixel Data. Both encoders
+received the same verified frame bytes. For YBR_FULL, both received the
+same RGB conversion. Lossless comparisons use the pixels in that shared
+input representation.
+
+| Transfer syntax | Frames accepted by both | Same codestream after removing COM, stock bridge | Same codestream after removing COM, matched precision |
+| --- | ---: | ---: | ---: |
+| Lossless (.201) | 410 | 351 | 410 |
+| Lossless RPCL (.202) | 410 | 351 | 410 |
+| Lossy (.203) | 299 | 240 | 299 |
+
+Both decoders recovered the source samples for all 820 comparable lossless
+configurations. The stock bridge used Bits Allocated for SIZ precision, while
+Rust used Bits Stored. With equal precision and both input and output storage
+widths preserved in the reference adapter, all 1,119 comparable configurations
+matched through EOC after omitting the encoder comment. The stock bridge
+produced no bytes beyond EOC at the native API. The paired Rust frames carried
+at most one zero byte after EOC. The size gate in the stock bridge rejected
+two fixture entries for each syntax, and Rust rejected one signed RGB fixture
+for each syntax. The lossy matrix excluded 111 PALETTE COLOR frames.
+
+On the stock lossy path, 24 project frames had a reconstruction difference
+between the two decoders on at least one codestream. With equal precision,
+22 frames still showed the difference. Rust clamps to the declared Bits
+Stored range. In these cases, the native bridge clamps to the 16-bit storage
+range. Clamping the reference output to the declared range reproduced the
+Rust pixels on both streams for every affected frame. The 49 comparable
+lossy configurations from the extension directory agreed without adjustment.
+
+The three archived fo-dicom HTJ2K files with excessive tails had 1,015,088,
+1,015,088, and 438,786 bytes after the structural EOC, including 955,911,
+955,911, and 429,262 nonzero bytes, respectively. Removing the tails produced
+identical pixels with both decoders. fo-dicom.Codecs commit `56a2da0` fixed
+the managed buffer ownership and length error by copying the exact native
+result before returning the rented array to the pool. The old code could
+also leave a dataset referencing a rented array that another operation could
+overwrite.
+
+The stock 8-bit bridge still loads signed input as unsigned and clamps
+decoded output to the unsigned range. The signed monochrome probe reproduced
+8,192 changed samples out of 16,384 in each cross-decode direction for both
+lossless syntaxes. A reference adapter that preserves signed input and output
+recovered all samples in both directions. The extension's signed 8-bit RGB
+fixture is a separate invalid DICOM encoder input under Table 8.2.14-1.
+
+#### Retest with the repaired fo-dicom.Codecs bridge
+
+The 2026-11-30 Windows x64 retest used the local HTJ2K bridge changes on
+fo-dicom.Codecs `d026cec` (OpenJPH 0.32.0) and Rust `a147eb5`. The native
+entry points receive sample storage width separately from codestream precision.
+The encoder handles signed input, interleaved and planar components, and
+outputs larger than the uncompressed frame. The decoder writes samples in
+the requested storage width and limits them to the declared stored range.
+
+The public transcoders encoded the same normalized Pixel Data from the 413
+extracted frames above. The harness grouped frames back into files in their
+original order and preserved palette lookup tables. Each reader reopened
+each encoder's DICOM output, decoded every frame, and saved native DICOM
+for pixel and layout checks. The paired corpus covers 293 file/syntax
+configurations. The one signed RGB input and 111 lossy palette configurations
+fall outside the applicable syntax attribute tables.
+
+| Syntax | Frame configurations | Same reconstruction and decoded layout in both readers | Exact lossless source recovery |
+| --- | ---: | ---: | ---: |
+| Lossless (.201) | 412 | 412 | 412 |
+| Lossless RPCL (.202) | 412 | 412 | 412 |
+| Lossy (.203) | 301 | 301 | n/a |
+
+All 1,125 codestream pairs agreed through structural EOC after removing the
+encoder COM marker. Quality comparisons for .203 use the per-encoder maximum
+sample error recorded for each frame. The 48 YBR_FULL frames used a common
+full-range RGB conversion before encoding. The comparison covers the codecs'
+behavior on that shared RGB representation.
+
+The maximum absolute .203 sample error across this corpus was 5. All paired
+DICOM frames contained zero or one alignment byte after EOC. Six additional
+layouts covered signed 8-bit and 12-bit monochrome, 8-bit samples in 16-bit
+words, and planar/interleaved RGB. Both lossless syntaxes passed all 48
+encoder/decoder combinations on those layouts. Both readers also reopened
+the three original historical DICOM files with excessive tails and produced
+identical pixels and decoded layout.
+
+The frame timing run on an Intel Core Ultra 9 185H used the Windows
+high-performance plan, logical CPU 4, Release binaries and automatic SIMD
+dispatch. The 1,125 configurations mapped to 943 distinct input/settings
+combinations per direction. The decoders read identical preloaded reference
+streams through structural EOC, with SHA-256 checked before timing. Both
+encoders consumed the same normalized pixel bytes. The Rust frame wrapper
+copied its owned result into a caller buffer. The native decoder wrote
+directly to its caller buffer. Each round ran 10 operations after warm-up,
+or 60 for frames at most 32 KiB. Of 1,886 distinct direction/input cases,
+248 received three reverse-order retest pairs. Another three longer pairs
+covered 102 short or unstable cases. Counts below expand the timings back
+to the original frames; worst is the largest aggregate Rust/OpenJPH ratio.
+
+| Syntax | Direction | Pass | Over 1.05 | Inconclusive | Worst |
+| --- | --- | ---: | ---: | ---: | ---: |
+| .201 | Encode | 377 | 34 | 1 | 2.22 |
+| .201 | Decode | 337 | 60 | 15 | 2.47 |
+| .202 | Encode | 377 | 34 | 1 | 3.36 |
+| .202 | Decode | 358 | 49 | 5 | 2.47 |
+| .203 | Encode | 259 | 40 | 2 | 2.93 |
+| .203 | Decode | 251 | 44 | 6 | 2.42 |
+
+The repaired-reference run missed the per-case performance gate. The slowest
+ratio occurred on a 3-by-3 RGB .202 encode at 68.2 microseconds for Rust and
+20.3 microseconds for OpenJPH. The full local results retain frame IDs, raw
+and stream hashes, per-batch ratios, absolute timings and classifications.
+
+#### Rust HTJ2K optimization retest
+
+The 2026-11-30 Rust working tree based on `a147eb5` used the same repaired
+OpenJPH binary, extracted pixels, options, CPU affinity and timing procedure
+as the preceding run. The extension directory contributed all 78 frames from
+its 18 files. The same signed RGB and lossy palette exclusions apply.
+
+The encoder now writes tile parts into the final buffer, fills in SOT and TLM
+lengths after each part, and reuses MEL and VLC storage across code blocks.
+Both directions handle single-block packet headers directly. The decoder
+borrows packet payloads from tile parts, reuses a bit window for short MagSgn
+fields, and packs reversible monochrome output as the last wavelet rows become
+available.
+
+The public transcoders passed all 293 file/syntax configurations. Both
+decoders restored the source pixels for 412/412 frames in each lossless
+syntax. For .203 they agreed for all 301 frames, with a maximum absolute
+source sample error of 5. All 1,125 pairs agreed through EOC after removing
+COM, and all decoded layouts matched. The 48 additional layout checks and
+the three historical DICOM files with excess tails also passed.
+
+Of 1,886 distinct input/direction measurements, 323 received three additional
+paired rounds and 93 received three longer pairs. Counts below include each
+original frame. The ratios use per-frame arithmetic means for encoding and
+medians of round means for decoding.
+
+| Syntax | Direction | Pass | Over 1.05 | Inconclusive | Worst ratio |
+| --- | --- | ---: | ---: | ---: | ---: |
+| .201 | Encode | 412 | 0 | 0 | 1.041 |
+| .201 | Decode | 403 | 7 | 2 | 1.314 |
+| .202 | Encode | 412 | 0 | 0 | 1.034 |
+| .202 | Decode | 406 | 6 | 0 | 1.315 |
+| .203 | Encode | 301 | 0 | 0 | 1.048 |
+| .203 | Decode | 295 | 6 | 0 | 1.275 |
+
+Encoding met the gate for all applicable cases. Decoding passed 1,104 of
+1,125 cases. The slowest relative decode was frame `F00138`, a 1890-by-2457
+12-bit monochrome image using .202. Rust took 19.15 ms and OpenJPH took
+14.56 ms. The two inconclusive .201 decodes were `F00164` and `F00378`.
+Per-frame measurements are in the local
+`.interop/htj2k-root-cause/performance-results.tsv`.
+
+#### HTJ2K stripe reconstruction and cleanup retest
+
+Sampling 2,500 instruction pointers on the large RGB frame `F00319` attributed
+946 samples to MagSgn reconstruction and 776 to the MEL/VLC loop. Further
+experiments on reverse-bitstream expansion and a narrow MagSgn kernel slowed
+full-frame decode. On the large grayscale frames, the profiles also showed
+substantial time in wavelet synthesis, native sample conversion and packing.
+
+The decoder now keeps the low-pass plane at its own resolution. It decodes
+the final detail bands one code-block row at a time, carries eight boundary
+rows between stripes, and packs grayscale samples or applies the reversible
+RGB transform as each stripe becomes available. Short MagSgn fields share
+register windows, and the VLC reader advances once for a pair of short codes.
+The encoder skips wholly zero reversible blocks and processes constant 9/7
+row prefixes using the same floating-point lifting sequence as other samples.
+
+The final Release binaries passed 293 public file/syntax configurations on
+the same corpus. Both readers restored all 412 source frames for each lossless
+syntax and agreed on all 301 lossy reconstructions. The maximum absolute lossy
+sample error was 5. All 1,125 codestream pairs matched through structural EOC
+after COM removal. The 48 additional layout checks and three original DICOM
+files with historical trailing bytes passed.
+
+| Syntax | Encode pass | Worst encode ratio | Decode pass | Decode inconclusive | Worst decode ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| .201 | 412/412 | 1.0442 | 412/412 | 0 | 1.0297 |
+| .202 | 412/412 | 1.0420 | 411/412 | 1 | 1.0798 |
+| .203 | 301/301 | 1.0484 | 301/301 | 0 | 1.0294 |
+
+Of 1,886 distinct timing cases, 359 triggered reverse-order retests and
+136 triggered longer retests. Ten disputed cases then received three
+additional paired rounds with five times the previous operation counts.
+The 1890-by-2457 grayscale frame `F00138` improved from 19.15 ms to
+14.60 ms on .202 decode against 14.49 ms for OpenJPH.
+
+The sole unresolved case was `F00313` on .202 decode. Its .201 and .202
+input streams have identical SHA-256. Nine additional independent process
+pairs measured both syntaxes at 100 decodes per round. Six more pairs reused
+the same preloaded input and output buffers for the two syntaxes, reversing
+case and implementation order. In the latter window Rust took 5.075 ms and
+OpenJPH took 5.448 ms on .202 (0.9314). Across all valid rounds their
+medians were 6.034 ms and 5.588 ms (1.0798). The full performance gate
+remains open. The final timing DLL SHA-256 was
+`F4B3E1429FA9D72DAC32348CA186C237DA366759BE8CC58D3976E71E84919E92`.
+
+Stage timing in a separate diagnostic build reproduced the slow case in
+four of five processes. The fast and slow runs spent about 2.09 and 2.33 ms
+in MagSgn, 0.14 and 0.35 ms packing the output, 0.10 and 0.17 ms copying
+it to the caller, and 0.001 and 0.18 ms releasing it. Final stripe wavelet
+synthesis stayed near 0.49 ms. Swapping syntax labels preserved the timing
+difference in the second position. Reserving the output earlier in the
+decode did not resolve it. The diagnostic timings are excluded from the
+performance statistics.
+
+#### HTJ2K native pixel buffer retest
+
+For large grayscale frames on the stripe path, the decoder now packs each
+reconstructed stripe into its own byte buffer. The public DICOM decoder
+passes ownership of those buffers to the destination frame. In the frame
+benchmark, Rust copies the complete decoded frame into the caller's
+contiguous buffer using `get_byte_range` before returning. This includes
+both the copy and release of the decoder's buffers in the measured interval.
+OpenJPH writes directly into its caller's buffer.
+
+The Release build passed all 293 public DICOM file/syntax configurations,
+48 additional layout checks and three historical files with trailing bytes.
+Both decoders recovered the shared source pixels on all 412 frames for each
+lossless syntax and agreed on all 301 lossy reconstructions (maximum
+absolute sample error 5). All 1,125 codestream pairs matched through EOC
+after COM removal. The timing DLL SHA-256 was
+`E1B07399A530CD9F0D26759B742E83A3C9107EB5B20981DADC452250BEA2F4A7`.
+
+| Syntax | Decode pass | Worst decode ratio | Encode pass | Worst encode ratio |
+| --- | ---: | ---: | ---: | ---: |
+| .201 | 412/412 | 1.03790 | 412/412 | 0.98141 |
+| .202 | 412/412 | 1.02661 | 412/412 | 1.00436 |
+| .203 | 301/301 | 1.04985 | 300/301 | 1.06729 |
+
+The three full round pairs triggered 353 reverse-order retests. Short or
+unstable timings triggered 131 longer retests. Nine remaining cases received
+three further round pairs at five times the longer operation counts. Results
+include every valid round. The previously unresolved `F00313` .202 decode
+took 5.353 ms in Rust and 5.547 ms in OpenJPH (0.96491). The slowest
+relative decode was `F00334` .203 at 3.196 ms versus 3.045 ms (1.04985).
+All applicable decodes passed the per-frame gate on this machine.
+
+The sole performance failure was `F00378` .203 encode, an 800-by-1422 RGB8
+frame. Six final paired rounds at 100 encodes per round produced ratios of
+1.06458 and 1.08916 in consecutive three-pair batches. The operation-weighted
+means across all valid rounds were 29.291 ms for Rust and 27.444 ms for
+OpenJPH (1.06729). No classifications remained inconclusive.
+The archived timings, pixels comparison table and binaries are under
+`.interop/htj2k-root-cause/optimization/native-stripes/`.
+
+#### HTJ2K quantization and cleanup retest
+
+Sampling 2,500 instruction pointers on the failing `F00378` .203 encode
+found 962 in the AVX2 cleanup row kernel, 338 in the RGB transform, 209 in
+row quantization, 377 in the forward 9/7 row and lifting kernels, 124 in
+the MEL writer and 83 in the MagSgn pair writer. On the borderline
+`F00334` .203 decode, 763 of 2,500 samples landed in horizontal inverse
+9/7 synthesis. MEL/VLC decoding accounted for 428 and RGB packing for 316.
+
+For irreversible AVX2 blocks at least 16 columns wide with a positive
+cleanup bit plane, the encoder now quantizes subband coefficients as it
+loads each group of quads. This removes the intermediate sign-magnitude
+block and its separate emptiness scan. The kernel shares the row
+quantizer's ties-to-even rounding and saturation rules. A unit test
+compares its coded bytes and empty-block decisions with packed cleanup
+on strided input, including odd dimensions and partial vector groups.
+
+Two inverse 9/7 row experiments passed through the frame benchmark. On
+`F00334`, combining scaling and interleaving with adjacent lifts measured
+3.221 ms versus 3.219 ms for the previous decoder. A single AVX2 scan
+across all four lifts measured 3.696 ms versus 3.212 ms. The release
+decoder retains the preceding implementation.
+
+The release matrix passed 1,125/1,125 decodes and 1,124/1,125 encodes.
+The previously failing `F00378` .203 encode measured 27.124 ms versus
+28.254 ms for OpenJPH (0.96001). The remaining `F00133` .203 encode
+measured 43.758 ms versus 40.859 ms across all rounds (1.07095).
+Its final two three-pair batches measured 0.94670 and 1.02811, leaving
+the classification inconclusive. The release timing DLL SHA-256 was
+`C88A81C84978397FFC19100BAF7F720E4C5A966559AC4A1C14E1A8745E7891C6`.
+Raw measurements and classifications are in
+`.interop/htj2k-root-cause/optimization/encode-stages/`.
+
+#### Classic JPEG 2000 before and after the local fo-dicom HTJ2K patch
+
+The 2026-11-30 Windows x64 A/B run compared fo-dicom.Codecs `d026cec`
+with that revision plus the local HTJ2K patch. Verification against Git
+covered 402 managed and native source and project files. The four changed
+production files belong to the HTJ2K managed codec, native bridge and
+OpenJPH interface. Both native DLLs were built with MSVC 14.44.35207 and
+Windows SDK 10.0.26100.0. Each public transcoder loaded its matching managed
+and native build with fo-dicom.core 5.2.6. The upstream pooled-buffer fix
+`56a2da0` predates both builds and also touched JPEG-LS. Classic JPEG
+2000 received its own pooled-output fix in `f04b9ce`, also in both builds.
+
+Both encoders consumed the same extracted Pixel Data. Both readers decoded
+both versions' outputs. The checks covered complete encapsulated Pixel Data
+(including fragment items and offset tables), each frame through structural
+EOC, trailing bytes, native samples and decoded layout.
+
+| Syntax | Comparable frame configurations | Same complete Pixel Data and decoded pixels | Zero / one trailing byte | Rejected by both encoders |
+| --- | ---: | ---: | ---: | ---: |
+| .90 lossless | 410 | 410 | 227 / 183 | 2 |
+| .91 lossy | 299 | 299 | 146 / 153 | 2 |
+
+All lossless samples matched the shared source. Both versions rejected
+the same two 3-by-3 inputs (`F00010` and `F00091`) for each syntax.
+The extension corpus contributed 77 lossless and 49 lossy comparisons.
+Old and patched native DLL SHA-256 values were respectively
+`9AC65C61B86AC824C7EFB2D4A69D22CFCAAD283A7E2731811A70E672C8300842`
+and `13A73B1ED8CF5D6D1237BF249B2A7C4CE482F163426E035B0DFD77C1B483C2D4`.
+The local report is `.interop/htj2k-root-cause/fo-classic-ab/frame-comparison.tsv`.
+
+Five distinct inputs ran in both directions for both syntaxes against the
+actual stock and patched native DLLs, with the same frame adapter. Each
+operation first reproduced the expected public bytes. Three independent
+paired rounds alternated implementation order on logical CPU 4. Three
+operations with single-round ratios above 1.05 received three reverse-order
+retest pairs. Across the 20 operations the aggregate patched/stock ratios
+ranged from 0.99416 to 1.01815. The largest was `F00009` .90 encode at
+39.148 ms patched versus 38.450 ms stock. Per-round results are under
+`.interop/htj2k-root-cause/fo-classic-ab/timings.tsv`.
+
+With the current Rust decoder, both AVX2 settings and fo-dicom agreed on
+all available public outputs. Enabling MCT and the photometric metadata
+update in the Rust encoder aligned its settings with fo-dicom and produced
+identical codestreams through EOC on all 709 comparable configurations.
+The four configurations without reference encoder output also passed
+cross-decoding on Rust-produced streams. The public results are in
+`.interop/htj2k-root-cause/classic-matched/public.tsv`.
+
+The separate Rust/OpenJPEG pilot on the same five distinct inputs found
+`F00133` .90 decode at 610.521 ms for Rust AVX2 versus 577.893 ms for
+OpenJPEG (1.05646, target below 1.00). With AVX2 disabled the same frame
+took 609.380 ms (1.05449, target at most 1.05). These three-pair pilot
+results do not establish full-matrix performance on the expanded corpus.
+
+#### F00133 entropy coding and decoding
+
+On the 1593-by-2430 grayscale frame, 2,437 of 2,500 classic lossless
+decode samples were in Tier-1 and its MQ decoder. A second diagnostic
+build separated the coding passes. Refinement accounted for 1,246
+samples and significance propagation for 739. The MQ reader now consumes
+four ordinary bytes per refill and handles stuffing and markers one byte
+at a time. A column of four previously refined samples shares one known
+magnitude context. A paired diagnostic measured 531.54 ms for the new
+lossless decoder, 612.76 ms for its predecessor and 578.21 ms for OpenJPEG.
+
+For HTJ2K lossy encoding, 1,099 of 2,500 samples landed in the cleanup
+row kernel and 305 in the MagSgn writer's single-field method. The AVX2
+encoder combines both halves of a long quad into one writer call when
+each half fits in 32 bits. In three independent round pairs on logical
+CPU 4, with 20 encodes per round, Rust took 36.49 ms and OpenJPH took
+43.42 ms per frame (0.84038). This is a single-frame result.
+
+Public DICOM tests on the updated binaries matched all 709 available
+classic reference codestreams through EOC with both AVX2 settings.
+The four configurations without a reference encoding again passed
+cross-decoding of Rust output. For HTJ2K all 1,125 codestream pairs
+matched through EOC after COM removal, both readers agreed on decoded
+samples and layout, and both lossless syntaxes recovered all 412 source
+frames. Results and individual timings are archived under
+`.interop/htj2k-root-cause/optimization/f133-profile/`.
 
 ## Running the Checks
 

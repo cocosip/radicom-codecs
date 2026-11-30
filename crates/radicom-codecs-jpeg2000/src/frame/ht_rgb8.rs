@@ -57,7 +57,11 @@ pub(super) unsafe fn pack(
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn pack_integer<const MCT: bool>(planes: [&[i32]; 3], pixels: usize, output: &mut Vec<u8>) {
+pub(crate) unsafe fn pack_integer<const MCT: bool>(
+    planes: [&[i32]; 3],
+    pixels: usize,
+    output: &mut Vec<u8>,
+) {
     let vector = |pos: usize| {
         // SAFETY: The caller requests only complete eight-pixel groups.
         let [y, cb, cr] = planes.map(|p| unsafe { _mm256_loadu_si256(p.as_ptr().add(pos).cast()) });
