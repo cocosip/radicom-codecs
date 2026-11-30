@@ -63,14 +63,14 @@ fn record_nonzero(accumulators: &mut [__m256i; 3], values: [__m256i; 3]) {
 }
 
 #[target_feature(enable = "avx2")]
-fn transform<T: Copy + Default + PartialEq>(
+fn transform<T: crate::scratch::Word + PartialEq>(
     pixels: &[[u8; 3]],
     vector: impl Fn([__m256i; 3], &mut [__m256i; 3]) -> [[T; 8]; 3],
     scalar: impl Fn([i32; 3]) -> [T; 3],
 ) -> ([Vec<T>; 3], [bool; 3]) {
     let (groups, tail) = pixels.as_chunks::<8>();
-    let mut planes: [Vec<[T; 8]>; 3] =
-        std::array::from_fn(|_| Vec::with_capacity(pixels.len().div_ceil(8)));
+    let mut planes: [Vec<T>; 3] =
+        std::array::from_fn(|_| crate::scratch::with_capacity(pixels.len()));
     let mut nonzero = [_mm256_setzero_si256(); 3];
     let lo_shuffle = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
     let hi_shuffle = _mm_setr_epi8(4, 5, 6, -1, 7, 8, 9, -1, 10, 11, 12, -1, 13, 14, 15, -1);
@@ -96,10 +96,9 @@ fn transform<T: Copy + Default + PartialEq>(
             &mut nonzero,
         );
         for (plane, samples) in planes.iter_mut().zip(values) {
-            plane.push(samples);
+            plane.extend_from_slice(&samples);
         }
     }
-    let mut planes = planes.map(Vec::into_flattened);
     let mut empty = nonzero.map(|v| _mm256_testz_si256(v, v) != 0);
     for pixel in tail {
         let values = scalar(pixel.map(i32::from));

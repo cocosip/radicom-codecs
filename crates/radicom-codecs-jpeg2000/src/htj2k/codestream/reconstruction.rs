@@ -4,7 +4,7 @@ use super::super::cleanup::BlockOutput;
 use super::super::packet::DecodedBlock;
 use super::*;
 
-pub(super) trait BandSample: Copy + Default {
+pub(super) trait BandSample: crate::scratch::Word {
     type Scale: Copy;
     fn scale(encoded: u16, guard: u8, orientation: u8) -> Self::Scale;
     fn scalar(bits: i32, scale: Self::Scale) -> Self;
@@ -138,6 +138,14 @@ pub(super) struct Stripes<'a, T: BandSample> {
     stripe: Vec<T>,
     rows: usize,
 }
+/// The low-pass plane and the stripe go back to the per-thread pool.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+impl<T: BandSample> Drop for Stripes<'_, T> {
+    fn drop(&mut self) {
+        crate::scratch::recycle(std::mem::take(&mut self.low));
+        crate::scratch::recycle(std::mem::take(&mut self.stripe));
+    }
+}
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 impl<'a, T: BandSample> Stripes<'a, T> {
     pub(super) fn new(
@@ -184,7 +192,7 @@ impl<'a, T: BandSample> Stripes<'a, T> {
             blocks: slots.into_iter(),
             low,
             border: vec![T::default(); 8 * width],
-            stripe: Vec::with_capacity((rows + 8) * width),
+            stripe: crate::scratch::with_capacity((rows + 8) * width),
             rows,
         }
     }

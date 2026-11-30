@@ -774,6 +774,7 @@ impl Tier1Decoder {
         }
     }
 
+    #[inline]
     fn set_significant_mq(
         &mut self,
         index: usize,
@@ -793,6 +794,7 @@ impl Tier1Decoder {
         self.set_significant_value(index, row, sign);
     }
 
+    #[inline]
     fn set_significant_value(&mut self, index: usize, row: usize, sign_bit: bool) {
         let one = 1i32 << self.bit_plane;
         let value = one | (one >> 1);
@@ -802,15 +804,34 @@ impl Tier1Decoder {
     }
 
     fn finish<const FRACTIONAL: i32>(&mut self) {
-        for (stripe, rows) in self.output.chunks_mut(self.width * 4).enumerate() {
+        let width = self.width;
+        for (stripe, rows) in self.output.chunks_mut(width * 4).enumerate() {
             let first = (stripe + 1) * self.stride + 1;
-            let columns = &self.data[first..first + self.width];
-            for (row, destination) in rows.chunks_exact_mut(self.width).enumerate() {
-                for (sample, column) in destination.iter_mut().zip(columns) {
-                    *sample = column[row] / (1 << FRACTIONAL);
+            let columns = &self.data[first..first + width];
+            // Each destination line reads one fixed lane of the four-row
+            // column, so every pass is a linear scan with a constant offset.
+            for (row, destination) in rows.chunks_exact_mut(width).enumerate() {
+                match row {
+                    0 => copy_line::<0, FRACTIONAL>(destination, columns),
+                    1 => copy_line::<1, FRACTIONAL>(destination, columns),
+                    2 => copy_line::<2, FRACTIONAL>(destination, columns),
+                    _ => copy_line::<3, FRACTIONAL>(destination, columns),
                 }
             }
         }
+    }
+}
+
+/// Copies one row of four-row column stripes, dividing by `2^FRACTIONAL`
+/// with the truncation toward zero that the division specifies.
+#[inline(always)]
+fn copy_line<const ROW: usize, const FRACTIONAL: i32>(
+    destination: &mut [i32],
+    columns: &[[i32; 4]],
+) {
+    let divisor = 1i32 << FRACTIONAL;
+    for (sample, column) in destination.iter_mut().zip(columns) {
+        *sample = column[ROW] / divisor;
     }
 }
 

@@ -89,7 +89,9 @@ pub(crate) fn encode_with_precincts(
     let mut transformed_planes = if mct && !reversible {
         let mut planes: Vec<Vec<f32>> = components
             .iter()
-            .map(|component| component.coefficients.iter().map(|&v| v as f32).collect())
+            .map(|component| {
+                crate::scratch::collect(component.coefficients.iter().map(|&v| v as f32))
+            })
             .collect();
         forward_ict_planes_f32(&mut planes);
         planes
@@ -100,7 +102,7 @@ pub(crate) fn encode_with_precincts(
 
     // Reversible coding keeps integer coefficients (already level shifted and
     // transformed); irreversible coding carries the OpenJPEG f32 9/7 result.
-    let mut float_planes: Vec<Vec<f32>> = Vec::with_capacity(components.len());
+    let mut float_planes = crate::scratch::Planes::<f32>(Vec::with_capacity(components.len()));
     for component in components.iter_mut() {
         component.build_code_blocks(DEFAULT_CODE_BLOCK, DEFAULT_CODE_BLOCK, precincts)?;
         if reversible {
@@ -115,9 +117,9 @@ pub(crate) fn encode_with_precincts(
             )?;
             float_planes.push(Vec::new());
         } else {
-            let mut plane = transformed_planes
-                .next()
-                .unwrap_or_else(|| component.coefficients.iter().map(|&v| v as f32).collect());
+            let mut plane = transformed_planes.next().unwrap_or_else(|| {
+                crate::scratch::collect(component.coefficients.iter().map(|&v| v as f32))
+            });
             wavelet::forward_97_f32(
                 &mut plane,
                 component.width as usize,
@@ -765,11 +767,11 @@ pub(crate) fn decode_with_mct(data: &[u8]) -> Result<(Vec<Component>, bool), Str
         let plane_width = component.width as usize;
         let plane_len = plane_width * component.height as usize;
         let mut coefficients = if reversible {
-            vec![0; plane_len]
+            crate::scratch::zeroed(plane_len)
         } else {
             Vec::new()
         };
-        let mut irreversible = (!reversible).then(|| vec![0.0; plane_len]);
+        let mut irreversible = (!reversible).then(|| crate::scratch::zeroed(plane_len));
         for resolution in 0..=levels {
             let precincts = component.precincts_including_empty(resolution);
             for precinct in precincts {

@@ -293,6 +293,17 @@ pub(crate) struct Component {
     bands: Vec<Vec<Vec<PrecinctBand>>>,
 }
 
+/// A dropped component offers its planes to the next frame on this thread.
+impl Drop for Component {
+    fn drop(&mut self) {
+        crate::scratch::recycle(std::mem::take(&mut self.coefficients));
+        crate::scratch::recycle(std::mem::take(&mut self.samples));
+        if let Some(plane) = self.irreversible.take() {
+            crate::scratch::recycle(plane);
+        }
+    }
+}
+
 impl Component {
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]

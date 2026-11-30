@@ -198,7 +198,9 @@ impl Layout {
         {
             let pixels = bytes.as_chunks::<3>().0;
             return Ok((0..3)
-                .map(|channel| pixels.iter().map(|p| i32::from(p[channel]) - 128).collect())
+                .map(|channel| {
+                    crate::scratch::collect(pixels.iter().map(|p| i32::from(p[channel]) - 128))
+                })
                 .collect());
         }
         if self.components == 1 {
@@ -207,19 +209,22 @@ impl Layout {
             let flip = if self.signed { center } else { 0 };
             let sample = |raw: i32| ((raw & mask) ^ flip) - center;
             let plane = if self.bits_allocated == 8 {
-                bytes.iter().map(|&v| sample(i32::from(v))).collect()
+                crate::scratch::collect(bytes.iter().map(|&v| sample(i32::from(v))))
             } else {
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&v| sample(i32::from(u16::from_le_bytes(v))))
-                    .collect()
+                crate::scratch::collect(
+                    bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&v| sample(i32::from(u16::from_le_bytes(v)))),
+                )
             };
             return Ok(vec![plane]);
         }
         let pixels = self.width * self.height;
-        let mut planes = vec![vec![0i32; pixels]; self.components as usize];
+        let mut planes: Vec<Vec<i32>> = (0..self.components)
+            .map(|_| crate::scratch::zeroed(pixels))
+            .collect();
         if self.ybr422 {
             for pair in 0..pixels / 2 {
                 let base = pair * 4;
@@ -610,7 +615,7 @@ unsafe fn normalized_mono16(
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
-    let mut out = Vec::<f32>::with_capacity(pixels.len());
+    let mut out = crate::scratch::with_capacity::<f32>(pixels.len());
     let (blocks, tail) = pixels.as_chunks::<16>();
     let output = out.spare_capacity_mut().as_chunks_mut::<16>().0;
     let center = _mm256_set1_epi32(center);
@@ -936,8 +941,8 @@ fn pack_validated(
 ) -> Result<Vec<u8>, String> {
     align_precision(&mut components, layout)?;
     let mut planes: Vec<Vec<i32>> = components
-        .into_iter()
-        .map(|component| component.samples)
+        .iter_mut()
+        .map(|component| std::mem::take(&mut component.samples))
         .collect();
     if convert_ybr {
         let [y, cb, cr] = planes.as_mut_slice() else {
@@ -950,7 +955,9 @@ fn pack_validated(
             (*y, *cb, *cr) = (r - center, g - center, b - center);
         }
     }
-    layout.write(&planes)
+    let bytes = layout.write(&planes);
+    planes.into_iter().for_each(crate::scratch::recycle);
+    bytes
 }
 
 /// Sets the encoded dataset's colour metadata. `mct_label` is the photometric

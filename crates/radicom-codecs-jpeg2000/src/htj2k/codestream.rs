@@ -82,10 +82,11 @@ pub(crate) fn encode(
         let mut planes: Vec<Vec<f32>> = components
             .iter_mut()
             .map(|component| {
-                std::mem::take(&mut component.coefficients)
-                    .into_iter()
-                    .map(|value| value as f32 * mul)
-                    .collect()
+                let integers = std::mem::take(&mut component.coefficients);
+                let plane =
+                    crate::scratch::collect(integers.iter().map(|&value| value as f32 * mul));
+                crate::scratch::recycle(integers);
+                plane
             })
             .collect();
         if mct {
@@ -153,9 +154,10 @@ pub(crate) fn encode_irreversible_mono(
 fn encode_planes(
     components: &mut [Component],
     options: &EncodeOptions,
-    mut irreversible_planes: Vec<Vec<f32>>,
+    irreversible_planes: Vec<Vec<f32>>,
     empty: &[bool],
 ) -> Result<Vec<u8>, String> {
+    let mut irreversible_planes = crate::scratch::Planes(irreversible_planes);
     let levels = options.levels;
     let reversible = options.reversible;
     let progression = options.progression;
@@ -715,7 +717,7 @@ pub(crate) fn decode_planes(
             comp.precision(),
             comp.signed(),
             if reversible {
-                vec![0; plane_area]
+                crate::scratch::zeroed(plane_area)
             } else {
                 Vec::new()
             },
@@ -787,6 +789,8 @@ pub(crate) fn decode_planes(
         plane_height as usize,
         plane_levels as u8,
     );
+    // Declared before the stripes that may borrow from it, so it outlives them.
+    let joined = std::cell::OnceCell::new();
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let mut destination = destination;
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -796,7 +800,6 @@ pub(crate) fn decode_planes(
         .filter(|part| !part.is_empty())
         .peekable();
     let mut tile_data = parts.next().unwrap_or_default();
-    let joined = std::cell::OnceCell::new();
     let mut cleanup = CleanupDecoder::default();
     for resolution in 0..=levels {
         for component in components.iter_mut() {
@@ -905,7 +908,7 @@ pub(crate) fn decode_planes(
                     let mut plane = component
                         .irreversible
                         .take()
-                        .unwrap_or_else(|| vec![0.0; plane_area]);
+                        .unwrap_or_else(|| crate::scratch::zeroed(plane_area));
                     for band in component.bands(resolution, precinct) {
                         let index = subband_index(resolution, band.orientation).max(0) as usize;
                         let step = quant.step(index).unwrap_or(QStep {

@@ -13,6 +13,7 @@ mod htj2k;
 mod marker;
 mod mq;
 mod quantization;
+mod scratch;
 mod tier1;
 mod tier2;
 mod wavelet;
@@ -290,6 +291,18 @@ fn error(codec: &str, op: &str, message: impl Into<String>) -> Error {
     .into()
 }
 
+/// Hands an encoded frame to the destination without copying it. The even
+/// padding is the one `PixelData::add_frame` applies to a fragment.
+fn add_encoded_frame(dst: &mut PixelData<'_>, mut frame: Vec<u8>) -> Result<u32, Error> {
+    if !frame.len().is_multiple_of(2) {
+        frame.push(0);
+    }
+    frame.shrink_to_fit();
+    dst.add_frame_buffer(std::sync::Arc::new(
+        radicom::model::buffer::MemoryBuffer::from(frame),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn operate(
     codec: &str,
@@ -368,7 +381,10 @@ fn operate(
             );
         }
         for frame in frames {
-            dst.add_frame(frame)
+            // The frame is handed over; `add_frame` would copy it.
+            let frame: radicom::model::buffer::SharedBuffer =
+                std::sync::Arc::new(radicom::model::buffer::MemoryBuffer::from(frame));
+            dst.add_frame_buffer(frame)
                 .map_err(|e| error(codec, "decode", e.to_string()))?;
         }
         Ok(())
@@ -450,8 +466,7 @@ fn operate(
             frames.push(encoded);
         }
         for frame in frames {
-            dst.add_frame(frame)
-                .map_err(|e| error(codec, "encode", e.to_string()))?;
+            add_encoded_frame(dst, frame).map_err(|e| error(codec, "encode", e.to_string()))?;
         }
         let mct_label = if apply_mct {
             Some(if encode_reversible {
@@ -636,8 +651,7 @@ fn operate_ht(
             );
         }
         for frame in frames {
-            dst.add_frame(frame)
-                .map_err(|e| error(codec, "encode", e.to_string()))?;
+            add_encoded_frame(dst, frame).map_err(|e| error(codec, "encode", e.to_string()))?;
         }
         // A multiple component transform requires the matching label; fo-dicom's
         // JPEG 2000 codec writes YBR_RCT/YBR_ICT for the same reason.
