@@ -19,6 +19,60 @@ JPEG, JPEG-LS, and JPEG 2000. Use the [HTJ2K workflow](#htj2k-workflow) for its
 three transfer syntaxes. Run JPEG 2000 and HTJ2K from extraction through
 interoperability under these workflows to establish fresh results.
 
+## fo-dicom.Codecs Reference Build
+
+The reference is fo-dicom.Codecs
+[`d026cecda31d5c0946e40e3ae4a4919a06260a66`](https://github.com/Efferent-Health/fo-dicom.Codecs/commit/d026cecda31d5c0946e40e3ae4a4919a06260a66).
+It vendors OpenJPEG 2.5.4 and OpenJPH 0.32.0. Older releases could put pooled
+array capacity into the DICOM fragment instead of the bytes written by
+the encoder. This produced large tails after EOC, sometimes with nonzero
+bytes left by a previous renter. The pinned revision includes the upstream
+fix that copies exactly the native result before returning the rented
+array. [Upstream fix `56a2da0`](https://github.com/Efferent-Health/fo-dicom.Codecs/commit/56a2da0)
+
+The local patch prepares the HTJ2K reference for this validation. It passes
+capacity and sample storage width explicitly to the native bridge, retries
+if the encoder needs a larger output buffer, preserves signed samples and
+planar input, and reconstructs into the declared Bits Stored range.
+Apply it to the pinned source revision and keep its license with the
+patch. [HTJ2K bridge patch](reference-patches/fo-dicom-codecs/d026cec-htj2k.patch)
+· [Upstream license](reference-patches/fo-dicom-codecs/LICENSE.txt)
+
+From the radicom-codecs root, point these commands at a clean reference
+checkout. Use a Visual Studio Developer PowerShell with the indicated
+Windows SDK and x64 toolset installed.
+
+```powershell
+$foCodecs = 'D:\Code\dotnet-source\fo-dicom.Codecs'
+$bridgePatch = (Resolve-Path 'docs/development/reference-patches/fo-dicom-codecs/d026cec-htj2k.patch').Path
+git -C $foCodecs switch --detach d026cecda31d5c0946e40e3ae4a4919a06260a66
+if ($LASTEXITCODE -ne 0) { throw 'Unable to select the reference revision.' }
+git -C $foCodecs apply --check $bridgePatch
+if ($LASTEXITCODE -ne 0) { throw 'The patch does not apply to this checkout.' }
+git -C $foCodecs apply $bridgePatch
+if ($LASTEXITCODE -ne 0) { throw 'Unable to apply the HTJ2K patch.' }
+
+$nativeProject = Join-Path $foCodecs 'Native/Windows64/build_x64/Dicom.Native.vcxproj'
+msbuild $nativeProject /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /p:VCToolsVersion=14.44.35207 /p:WindowsTargetPlatformVersion=10.0.26100.0
+if ($LASTEXITCODE -ne 0) { throw 'The reference native build failed.' }
+$nativeDll = Join-Path $foCodecs 'Native/Windows64/build_x64/bin/x64/Release/Dicom.Native/Dicom.Native.dll'
+Get-FileHash $nativeDll -Algorithm SHA256
+```
+
+For an already patched checkout, validate it with
+`git -C $foCodecs apply --reverse --check $bridgePatch` before building.
+Build the public reference harness in Release from that checkout's
+`Codec/*.cs` with .NET 10, fo-dicom 5.2.6,
+CommunityToolkit.HighPerformance 8.4.0 and unsafe code enabled. Stage the
+rebuilt native DLL next to the harness and register `NativeTranscoderManager`.
+The patched managed HTJ2K codec and native library are a matched pair.
+Record the source revision, patch hash, DLL hash and build options.
+
+Locate structural EOC before measuring the tail. An odd codestream length
+requires one zero DICOM alignment byte. A larger tail or a nonzero
+alignment byte fails the output check. Keep the original files for
+cross-decoding through both public DICOM transcoders.
+
 ## JPEG 2000 AVX2
 
 JPEG 2000 Lossless and Lossy enable AVX2 by default on supported x86 and
@@ -66,9 +120,10 @@ OpenJPEG (Rust/reference < `1.00`). With AVX2 disabled, Rust may take up to
   architecture, toolchains, source revisions, native-library build options,
   and active SIMD paths. Pin both to the same logical CPU and verify that each
   codec, including the native library, uses one worker.
-- Time one implementation per process. Finish its entire series and wait for
-  the last process to exit before starting the other implementation. Keep the
-  case order, warm-up, and iteration counts equal. Run builds, tests, data
+- For separate-process measurements, time one implementation per process.
+  Finish its entire series and let the process exit before starting the other
+  implementation. Keep the case order, warm-up, and iteration counts equal.
+  Run builds, tests, data
   preparation, and other benchmarks outside the timing window. Record process
   start and end times, the power mode, and the order in which each pair runs.
   Alternate which implementation runs first across the three round pairs.
@@ -84,6 +139,65 @@ OpenJPEG (Rust/reference < `1.00`). With AVX2 disabled, Rust may take up to
   ten measured operations per case per round after warm-up. Batch short
   operations equally on both sides. Save each round's elapsed time and
   operation count.
+
+### Interleaved timing on a shared machine
+
+When other applications run on the test machine, use one worker process and
+pin it to one logical CPU. Load both the C/C++ reference adapter and the Rust
+adapter into that process. Invoke them synchronously from the same thread,
+one at a time. Warm up both sides and verify their output hashes before each
+case. Pass the same preloaded input and operation count to both sides of
+each pair. Start with a target batch length of about 20 ms for the slower
+implementation, or one operation when a frame takes longer. Reverse the
+starting side between consecutive batches and independent rounds. Use
+separate worker processes for Rust with AVX2 enabled and disabled, each
+paired with OpenJPEG. The 2026-12-01 run used logical CPU 4, affinity mask
+`0x10`, and the Windows High Performance plan.
+
+Save wall time, thread CPU time, order, and count for every batch. CPU time
+can help identify preemption. Use elapsed wall time to calculate the
+performance gate. Sum the batches for each implementation within a round
+before calculating the weighted encode mean or median of decode round
+means. Close spacing reduces exposure to changes in background load
+between measurements. Shared caches, memory bandwidth and scheduling can
+still affect either batch. Report separate-process and interleaved series
+independently. If their threshold classifications disagree, record the case
+as inconclusive and repeat it under a stable configuration.
+
+The 2026-12-01 JPEG 2000 pilot reused the same inputs and binaries for
+24 distinct comparisons. The median range of the three round ratios,
+expressed relative to each comparison's median ratio, decreased from
+10.54% in separate processes to 2.53% with interleaving. The range
+decreased for 21 of the 24 comparisons.
+
+### Align codestream comments for binary comparison
+
+JPEG 2000 codestreams can include a COM marker (`0xFF64`). A difference in
+its text changes the full codestream bytes and hash. For classic JPEG 2000
+(.90 and .91), the Rust encoder and the pinned OpenJPEG 2.5.4 build emit
+`Created by OpenJPEG version 2.5.4`. `RADICOM_HTJ2K_COM` applies to HTJ2K
+(.201, .202 and .203).
+
+Rust defaults to `radicom-codecs <version>`. Cargo supplies the package
+version at build time. For HTJ2K binary tests, read the exact COM text from
+a reference codestream and set `RADICOM_HTJ2K_COM` before starting the Rust
+test worker. The worker reads the variable on its first HTJ2K encode. For
+the pinned OpenJPH 0.32.0 build, use `OpenJPH Ver 0.32.0.`, including the
+final period. In a dedicated test shell, run the local Rust encoder harness
+with its encode job list.
+
+```powershell
+$env:RADICOM_HTJ2K_COM = 'OpenJPH Ver 0.32.0.'
+& $rustHarness $encodeJobList
+Remove-Item Env:RADICOM_HTJ2K_COM
+```
+
+With the comments aligned, require byte-for-byte equality of the complete
+codestreams through structural EOC, including COM. Record the original
+SHA-256, lengths and first differing offset. Check the encapsulated Pixel
+Data and fragment alignment. Decode each encoder's original DICOM with
+both public decoders. Require byte-identical native Pixel Data and matching
+layout for the same input codestream.
 
 ## Standard Validation Workflow
 
@@ -120,10 +234,8 @@ the end-of-codestream (EOC) marker, including nonzero bytes. Record the DICOM
 file, encapsulated Pixel Data, and codestream sizes independently of codec
 correctness and performance.
 
-Rust's default COM text is `radicom-codecs <version>`. Cargo reads the
-workspace package version at build time. The next build picks up the
-normal `Cargo.toml` version bump. Set `RADICOM_HTJ2K_COM` only in the test
-process environment to align the reference comment.
+Apply the [COM alignment procedure](#align-codestream-comments-for-binary-comparison)
+before timing the HTJ2K encoder or comparing its output.
 
 1. **Benchmark encoding with the shared timing rules.** Give Rust and OpenJPH
    the same raw frames and effective settings for each HTJ2K transfer syntax.
@@ -135,9 +247,8 @@ process environment to align the reference comment.
    codestream length and SHA-256, and the location and length of any trailing
    bytes. Use DICOM frame boundaries and the HTJ2K tile-part lengths to locate
    EOC. Record fragment alignment and excess trailing bytes separately.
-   Set `RADICOM_HTJ2K_COM` for the Rust test process to the pinned OpenJPH
-   build's COM text, for example `OpenJPH Ver 0.32.0.`. Compare the original
-   codestreams byte for byte through EOC with that override in effect.
+   Compare the original codestreams byte for byte through EOC with the
+   test COM override in effect.
    Investigate malformed boundaries, unexpected trailing data, and
    incompatible codestream settings. Retain the complete DICOM output for
    interoperability checks.
@@ -1062,10 +1173,59 @@ encapsulated Pixel Data for all 1,125 frames. All four encoder/decoder
 combinations again returned identical native Pixel Data. The matching
 hashes and byte comparisons are in `.interop/validation-20261201/configured-com/`.
 
+### Same-core interleaved retest on Windows x64, 2026-12-01
+
+The retest used Rust `fa724cd` and the patched fo-dicom.Codecs reference.
+It extracted 413 frames from 101 files, including all 78 frames from the
+18 extension files. Both Rust AVX2 settings matched the reference's full
+codestreams and encapsulated Pixel Data for all 709 comparable classic
+JPEG 2000 frames. The reference again rejected two 3-by-3 inputs for each
+classic syntax. A diagnostic build encoded all four configurations after
+reducing the resolution level count from six to two. Both public
+decoders agreed on the Rust outputs for those configurations. HTJ2K
+matched all 1,125 complete codestreams and encapsulated Pixel Data with
+the COM override. Both public decoders returned identical native Pixel
+Data and layout. Lossless frames restored the source exactly. The largest
+absolute source sample error for `.203` was 5.
+
+Classic JPEG 2000 completed three separate-process rounds per mode and
+three interleaved rounds for 451 selected operations. HTJ2K used three
+full interleaved rounds and three targeted rounds for 37 operations.
+Identical input, syntax and settings shared measurements and expanded
+back to every applicable frame. The classic counts omit the four
+configurations without a public reference codestream.
+
+| Family and Rust mode | Pass | Over the limit | Inconclusive |
+| --- | ---: | ---: | ---: |
+| JPEG 2000, AVX2 | 1,406 | 1 | 11 |
+| JPEG 2000, AVX2 disabled | 1,342 | 0 | 76 |
+| HTJ2K, automatic dispatch | 2,244 | 0 | 6 |
+
+The 800-by-1422 RGB8 frame `F00377` exceeded the `.90` AVX2 decode limit
+in both series. Rust took 189.48 ms against OpenJPEG's 180.41 ms in
+separate processes and 253.04 ms against 225.80 ms in the interleaved
+series. The six inconclusive HTJ2K configurations were all encodes.
+Every HTJ2K decode met the limit. The original and interleaved timings,
+frame comparisons, hashes and logs are in `.interop/retest-20261201/`.
+
+The follow-up isolated `F00377` and used the original separate-process
+method on logical CPU 4. The same Release binaries decoded the same
+codestream after verifying the input and output hashes. Each side ran
+10 measured decodes in each of six pairs, alternating the starting side.
+The first three pairs produced a Rust/OpenJPEG median ratio of 0.9138
+and the last three produced 0.9154. Across all six new pairs the medians
+were 165.72 ms for Rust and 180.91 ms for OpenJPEG, a ratio of 0.9160.
+Including the original three separate-process pairs gives 167.04 ms
+and 180.55 ms, a ratio of 0.9251. The isolated measurement met the
+strict `< 1.00` limit in both batches. The earlier measurements remain
+in the full-run results. Per-pair data is in
+`.interop/retest-20261201/validated/f00377-90-avx2-separate-retest.tsv`.
+
 ## Running the Checks
 
-Build the reference libraries from a pinned fo-dicom.Codecs revision. Pass the
-reference source directory and the paths of any additional DICOM test
+Follow the [fo-dicom.Codecs reference build](#fo-dicomcodecs-reference-build)
+to prepare the matching managed and native code. Pass the reference source
+directory and the paths of any additional DICOM test
 directories to the local validation harness. The caller chooses the number,
 names, and locations of the additional directories for each run. Record each
 input path and its corpus identifier in the local run configuration. Prepare

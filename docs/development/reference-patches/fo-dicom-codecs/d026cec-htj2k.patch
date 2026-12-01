@@ -1,0 +1,519 @@
+diff --git a/Codec/DicomHtJpeg2000Codec.cs b/Codec/DicomHtJpeg2000Codec.cs
+index e93e100..5b91580 100644
+--- a/Codec/DicomHtJpeg2000Codec.cs
++++ b/Codec/DicomHtJpeg2000Codec.cs
+@@ -108,6 +108,15 @@ namespace FellowOakDicom.Imaging.NativeCodec
+ 
+     public abstract class DicomHtJpeg2000NativeCodec : DicomHtJpeg2000Codec
+     {
++        [DllImport("Dicom.Native", EntryPoint = "InvokeHTJ2KEncodeFrame")]
++        private static extern unsafe EncodeStatus EncodeFrame(ref Htj2k_outdata output, byte* source,
++            ulong length, ref Frameinfo info, OPJ_PROG_ORDER order, ulong capacity, uint storageBytes,
++            uint shift, uint planar);
++
++        [DllImport("Dicom.Native", EntryPoint = "InvokeHTJ2KDecodeFrame")]
++        private static extern unsafe void DecodeFrame(ref Raw_outdata output, byte* source,
++            ulong length, ulong capacity, uint storageBytes, uint stored, int signed, uint components);
++
+         // Encode HTJ2K for win_x64
+         [DllImport("Dicom.Native.dll", CharSet = CharSet.Unicode, CallingConvention = CallingConvention.StdCall, EntryPoint = "InvokeHTJ2KEncode")]
+         public static extern unsafe EncodeStatus InvokeHTJ2KEncode_win(ref Htj2k_outdata j2c_outinfo, byte* source, ulong sourceLength, ref Frameinfo frameinfo, OPJ_PROG_ORDER progressionOrder = OPJ_PROG_ORDER.PROG_UNKNOWN);
+@@ -196,6 +205,16 @@ namespace FellowOakDicom.Imaging.NativeCodec
+                             "Use a lossless transfer syntax or convert the pixel data to RGB before encoding.");
+                 }
+ 
++                if (oldPixelData.SamplesPerPixel > 1 || oldPixelData.PhotometricInterpretation == PhotometricInterpretation.PaletteColor)
++                {
++                    if (oldPixelData.PixelRepresentation == PixelRepresentation.Signed)
++                        throw new DicomCodecException("HTJ2K color and palette encoding requires unsigned pixels.");
++                }
++                if ((oldPixelData.BitsAllocated != 8 && oldPixelData.BitsAllocated != 16) ||
++                    oldPixelData.BitsStored == 0 || oldPixelData.HighBit >= oldPixelData.BitsAllocated ||
++                    oldPixelData.HighBit + 1 < oldPixelData.BitsStored)
++                    throw new DicomCodecException("Invalid HTJ2K input sample layout.");
++
+                 DicomHtJpeg2000Params jparams = (DicomHtJpeg2000Params)parameters;
+ 
+                 if (jparams == null)
+@@ -229,7 +248,7 @@ namespace FellowOakDicom.Imaging.NativeCodec
+                     {
+                         width = oldPixelData.Width,
+                         height = oldPixelData.Height,
+-                        bitsPerSample = (byte)oldPixelData.BitsAllocated,
++                        bitsPerSample = (byte)oldPixelData.BitsStored,
+                         componentCount = (byte)oldPixelData.SamplesPerPixel,
+                         isSigned = oldPixelData.PixelRepresentation == PixelRepresentation.Signed,
+                         isUsingColorTransform = oldPixelData.SamplesPerPixel > 1
+@@ -251,23 +270,26 @@ namespace FellowOakDicom.Imaging.NativeCodec
+                     {   
+                         Htj2k_outdata j2c_outinfo;
+ 
+-                        fixed (byte * pjpegHT2KData = jpegHT2KData)
+                         {
+-                            j2c_outinfo = new Htj2k_outdata
+-                            {
+-                                buffer = pjpegHT2KData
+-                            };
+-
+-                            EncodeStatus status = EncodeStatus.Unknown;
+-
+-                            if (Platform.Current.Equals(Platform.Type.win_x64) || Platform.Current.Equals(Platform.Type.win_arm64))
+-                                status = InvokeHTJ2KEncode_win(ref j2c_outinfo, (byte*)frameArray.Pointer, (ulong)frameData.Data.Length, ref frameinfo, progressionOrder);
+-                            else
+-                                status = InvokeHTJ2KEncode(ref j2c_outinfo, (byte*)frameArray.Pointer, (ulong)frameData.Data.Length, ref frameinfo, progressionOrder);
+-
+-                            if (!status.Equals(EncodeStatus.Success))
++                            var planar = oldPixelData.SamplesPerPixel > 1 && oldPixelData.PlanarConfiguration == PlanarConfiguration.Planar;
++                            var shift = (uint)(oldPixelData.HighBit + 1 - oldPixelData.BitsStored);
++                            while (true)
+                             {
+-                                throw new DicomCodecException("Error in HTJ2K encode stream => output buffer data has an incorrect size");
++                                EncodeStatus status;
++                                fixed (byte* output = jpegHT2KData)
++                                {
++                                    j2c_outinfo = new Htj2k_outdata { buffer = output };
++                                    status = EncodeFrame(ref j2c_outinfo, (byte*)frameArray.Pointer, (ulong)frameArray.Count,
++                                        ref frameinfo, progressionOrder, (ulong)jpegHT2KData.Length,
++                                        (uint)oldPixelData.BytesAllocated, shift, planar ? 1u : 0u);
++                                }
++
++                                if (status == EncodeStatus.Success) break;
++                                if (j2c_outinfo.size_outbuffer <= (ulong)jpegHT2KData.Length || j2c_outinfo.size_outbuffer > int.MaxValue)
++                                    throw new DicomCodecException("HTJ2K encoding failed.");
++                                var larger = pool.Rent((int)j2c_outinfo.size_outbuffer);
++                                pool.Return(jpegHT2KData);
++                                jpegHT2KData = larger;
+                             }
+ 
+                             // The pooled array is returned to the pool in the finally block below, so it
+@@ -292,6 +314,13 @@ namespace FellowOakDicom.Imaging.NativeCodec
+                             if (oldPixelData.NumberOfFrames == 1)
+                                 buffer = EvenLengthBuffer.Create(buffer);
+ 
++                            if (frameinfo.isUsingColorTransform)
++                            {
++                                newPixelData.PhotometricInterpretation = frameinfo.isReversible
++                                    ? PhotometricInterpretation.YbrRct : PhotometricInterpretation.YbrIct;
++                                newPixelData.PlanarConfiguration = PlanarConfiguration.Interleaved;
++                            }
++                            newPixelData.HighBit = (ushort)(newPixelData.BitsStored - 1);
+                             newPixelData.AddFrame(buffer);
+                         }
+                     }
+@@ -333,15 +362,6 @@ namespace FellowOakDicom.Imaging.NativeCodec
+                 {
+                     IByteBuffer htjpeg2kData = oldPixelData.GetFrame(frame);
+ 
+-                    //Converting photmetricinterpretation YbrFull or YbrFull422 to RGB
+-                    if (oldPixelData.PhotometricInterpretation == PhotometricInterpretation.YbrFull)
+-                    {
+-                        htjpeg2kData = PixelDataConverter.YbrFullToRgb(htjpeg2kData);
+-                    }
+-                    else if (oldPixelData.PhotometricInterpretation == PhotometricInterpretation.YbrFull422)
+-                    {
+-                        htjpeg2kData = PixelDataConverter.YbrFull422ToRgb(htjpeg2kData, oldPixelData.Width);
+-                    }
+ 
+                     PinnedByteArray htjpeg2kArray = new PinnedByteArray(htjpeg2kData.Data);
+ 
+@@ -374,10 +394,11 @@ namespace FellowOakDicom.Imaging.NativeCodec
+                                     buffer = prawdata
+                                 };
+ 
+-                                if (Platform.Current.Equals(Platform.Type.win_x64) || Platform.Current.Equals(Platform.Type.win_arm64))
+-                                    InvokeHTJ2KDecode_win(ref raw_Outdata, (byte*)htjpeg2kArray.Pointer, (ulong)htjpeg2kArray.Count);
+-                                else
+-                                    InvokeHTJ2KDecode(ref raw_Outdata, (byte*)htjpeg2kArray.Pointer, (ulong)htjpeg2kArray.Count); ;
++                                DecodeFrame(ref raw_Outdata, (byte*)htjpeg2kArray.Pointer, (ulong)htjpeg2kArray.Count,
++                                    (ulong)frameData.Length, (uint)newPixelData.BytesAllocated, newPixelData.BitsStored,
++                                    (int)newPixelData.PixelRepresentation, newPixelData.SamplesPerPixel);
++                                if (raw_Outdata.size_outbuffer == 0)
++                                    throw new DicomCodecException("HTJ2K stream is incompatible with the destination pixel layout.");
+ 
+                                 // Same reason as in Encode: copy out of the pooled array before it goes
+                                 // back to the pool, and at the exact decoded size instead of the pool
+@@ -394,6 +415,14 @@ namespace FellowOakDicom.Imaging.NativeCodec
+                                 if (oldPixelData.NumberOfFrames == 1)
+                                     buffer = EvenLengthBuffer.Create(buffer);
+ 
++                                if (newPixelData.SamplesPerPixel == 3)
++                                {
++                                    if (oldPixelData.PhotometricInterpretation == PhotometricInterpretation.YbrFull)
++                                        buffer = PixelDataConverter.YbrFullToRgb(buffer);
++                                    newPixelData.PhotometricInterpretation = PhotometricInterpretation.Rgb;
++                                    newPixelData.PlanarConfiguration = PlanarConfiguration.Interleaved;
++                                }
++                                newPixelData.HighBit = (ushort)(newPixelData.BitsStored - 1);
+                                 newPixelData.AddFrame(buffer);
+                             }
+                         }
+@@ -460,4 +489,4 @@ namespace FellowOakDicom.Imaging.NativeCodec
+             }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/Native/Common/OpenJPH/interface/ojph_interface.cpp b/Native/Common/OpenJPH/interface/ojph_interface.cpp
+index 5efa01d..c5721ee 100644
+--- a/Native/Common/OpenJPH/interface/ojph_interface.cpp
++++ b/Native/Common/OpenJPH/interface/ojph_interface.cpp
+@@ -11,8 +11,14 @@
+ using namespace ojph;
+ using namespace std;
+ 
+-EncodeStatus HTJpeg2000EncodeStream(Htj2k_outdata *j2c_outinfo, const unsigned char *source, size_t sourceLength, const struct Frameinfo *finfo, ojph::PROGRESSION_ORDER progression_order)
++EncodeStatus HTJpeg2000EncodeStream(Htj2k_outdata *j2c_outinfo, const unsigned char *source, size_t sourceLength, const Frameinfo *finfo, ojph::PROGRESSION_ORDER progression_order, size_t capacity, unsigned storageBytes, unsigned shift, bool planar)
+ {
++    const unsigned precision = finfo->bitsPerSample;
++    if (precision == 0 || precision > 16 || storageBytes < 1 || storageBytes > 2 ||
++        precision + shift > 8 * storageBytes || !finfo->width || !finfo->height ||
++        (finfo->componentCount != 1 && finfo->componentCount != 3) ||
++        size_t(finfo->width) * finfo->height * finfo->componentCount * storageBytes > sourceLength)
++        return EncodeStatus::Failed;
+     size_t decompositions_ = 5;
+     bool request_tlm_marker_ = true;
+     bool set_tilepart_divisions_at_components_ = false;
+@@ -95,58 +101,38 @@ EncodeStatus HTJpeg2000EncodeStream(Htj2k_outdata *j2c_outinfo, const unsigned c
+     codestream.write_headers(&encoder);
+ 
+     // Encode the image
+-    const ui8 bytesPerPixel = finfo->bitsPerSample / 8;
+     ui32 next_comp;
+-    line_buf *cur_line = codestream.exchange(NULL, next_comp);
+-
+-    siz = codestream.access_siz();
+-    ui32 height = siz.get_image_extent().y - siz.get_image_offset().y;
+-
+-    for (size_t y = 0; y < height; y++)
++    line_buf *line = codestream.exchange(NULL, next_comp);
++    const size_t width = finfo->width;
++    const size_t height = finfo->height;
++    const size_t components = finfo->componentCount;
++    const unsigned mask = (1u << precision) - 1;
++    const int sign = finfo->isSigned ? 1 << (precision - 1) : 0;
++    std::vector<size_t> rows(components, 0);
++    for (size_t n = 0; n < height * components; ++n)
+     {
+-        for (size_t c = 0; c < siz.get_num_components(); c++)
++        const size_t c = next_comp;
++        const size_t row = rows[c]++;
++        const size_t stride = planar ? 1 : components;
++        const size_t start = planar ? (c * height + row) * width : row * width * components + c;
++        const unsigned char *input = source + start * storageBytes;
++        for (size_t x = 0; x < width; ++x)
+         {
+-            int *dp = cur_line->i32;
+-
+-            if (finfo->bitsPerSample <= 8)
+-            {
+-                uint8_t *pIn = (uint8_t *)(source + (y * finfo->width * bytesPerPixel * siz.get_num_components()) + c);
+-                for (size_t x = 0; x < finfo->width; x++)
+-                {
+-                    *dp++ = *pIn;
+-                    pIn += siz.get_num_components();
+-                }
+-            }
+-            else
+-            {
+-                if (finfo->isSigned)
+-                {
+-                    int16_t *pIn = (int16_t *)(source + (y * finfo->width * bytesPerPixel));
+-                    for (size_t x = 0; x < finfo->width; x++)
+-                    {
+-                        *dp++ = *pIn++;
+-                    }
+-                }
+-                else
+-                {
+-                    uint16_t *pIn = (uint16_t *)(source + (y * finfo->width * bytesPerPixel));
+-                    for (size_t x = 0; x < finfo->width; x++)
+-                    {
+-                        *dp++ = *pIn++;
+-                    }
+-                }
+-            }
+-
+-            cur_line = codestream.exchange(cur_line, next_comp);
++            const unsigned char *p = input + x * stride * storageBytes;
++            const unsigned word = storageBytes == 1 ? p[0] : p[0] | (unsigned(p[1]) << 8);
++            const int value = int((word >> shift) & mask);
++            line->i32[x] = (value ^ sign) - sign;
+         }
++        line = codestream.exchange(line, next_comp);
+     }
+ 
+     codestream.flush();
+     EncodeStatus status;
+ 
+-    if (encoder.getBuffer().size() < sourceLength)
++    j2c_outinfo->size_outbuffer = encoder.getBuffer().size();
++    if (j2c_outinfo->size_outbuffer <= capacity)
+     {
+-        j2c_outinfo->size_outbuffer = encoder.getBuffer().size();
++        // The caller owns the output buffer and can retry at the reported size.
+         memcpy(j2c_outinfo->j2c_buffer, encoder.getBuffer().data(), sizeof(unsigned char) * j2c_outinfo->size_outbuffer);
+         status = EncodeStatus::Success;
+     }
+@@ -162,7 +148,7 @@ EncodeStatus HTJpeg2000EncodeStream(Htj2k_outdata *j2c_outinfo, const unsigned c
+     return status;
+ }
+ 
+-void HTJpeg2000DecodeStream(Decoded_outdata *raw_outinfo, const unsigned char *source, size_t sourceLength)
++void HTJpeg2000DecodeStream(Decoded_outdata *raw_outinfo, const unsigned char *source, size_t sourceLength, size_t capacity, unsigned storageBytes, unsigned stored, int expectedSign, unsigned expectedComponents)
+ {
+     ojph::codestream codestream;
+     ojph::mem_infile mem_file;
+@@ -175,146 +161,61 @@ void HTJpeg2000DecodeStream(Decoded_outdata *raw_outinfo, const unsigned char *s
+     // getting and setting decoding parameters
+     Frameinfo frameInfo;
+     param_siz siz = codestream.access_siz();
+-    frameInfo.width = siz.get_image_extent().x - siz.get_image_offset().x;
++    raw_outinfo->size_outbuffer = 0;
++    const auto extent = siz.get_image_extent();
++    const auto origin = siz.get_image_offset();
++    if (extent.x <= origin.x || extent.y <= origin.y || extent.x - origin.x > 65535 ||
++        extent.y - origin.y > 65535 || (siz.get_num_components() != 1 && siz.get_num_components() != 3))
++        return;
++    frameInfo.width = extent.x - origin.x;
+     frameInfo.height = siz.get_image_extent().y - siz.get_image_offset().y;
+     frameInfo.componentCount = siz.get_num_components();
+     frameInfo.bitsPerSample = siz.get_bit_depth(0);
+     frameInfo.isSigned = siz.is_signed(0);
+ 
+-    Ipoint imageOffset;
+-    imageOffset.x = siz.get_image_offset().x;
+-    imageOffset.y = siz.get_image_offset().y;
+-
+-    Isize tileSize;
+-    tileSize.width = siz.get_tile_size().w;
+-    tileSize.height = siz.get_tile_size().h;
+-
+-    Ipoint tileOffset;
+-    tileOffset.x = siz.get_tile_offset().x;
+-    tileOffset.y = siz.get_tile_offset().y;
+-
+-    param_cod cod = codestream.access_cod();
+-    size_t numDecompositions = cod.get_num_decompositions();
+-    bool isReversible = cod.is_reversible();
+-    int progressionOrder = cod.get_progression_order();
+-
+-    Isize blockDimensions;
+-    blockDimensions.width = cod.get_block_dims().w;
+-    blockDimensions.height = cod.get_block_dims().h;
+-
+-    int numLayers_ = cod.get_num_layers();
+-    frameInfo.isUsingColorTransform = cod.is_using_color_transform();
+-
+-    // calculate the resolution at the requested decomposition level and allocate destination buffer
+-    int decompositionLevel = 0;
+-    Isize sizeAtDecompositionLevel(frameInfo.width, frameInfo.height);
+-
+-    const size_t bytesPerPixel = (frameInfo.bitsPerSample + 8 - 1) / 8;
+-    const size_t destinationSize = sizeAtDecompositionLevel.width * sizeAtDecompositionLevel.height * frameInfo.componentCount * bytesPerPixel;
+-    vector<uint8_t> decoded_buffer;
+-    decoded_buffer.resize(destinationSize);
+-
+-    // set the level to read to and reconstruction level to the specified decompositionLevel
+-    codestream.restrict_input_resolution(decompositionLevel, decompositionLevel);
+-
+-    if (frameInfo.componentCount == 1)
+-    {
+-        codestream.set_planar(true);
+-    }
+-    else
++    const unsigned precision = frameInfo.bitsPerSample;
++    if (!stored) stored = precision;
++    if (!storageBytes) storageBytes = (precision + 7) / 8;
++    if (!stored || stored > precision || precision > 16 ||
++        (storageBytes != 1 && storageBytes != 2) || stored > storageBytes * 8 ||
++        (expectedSign >= 0 && frameInfo.isSigned != static_cast<bool>(expectedSign)) ||
++        (expectedComponents && expectedComponents != frameInfo.componentCount))
++        return;
++
++    const size_t width = frameInfo.width;
++    const size_t height = frameInfo.height;
++    const size_t components = frameInfo.componentCount;
++    for (unsigned c = 0; c < components; ++c)
+     {
+-        if (frameInfo.isUsingColorTransform)
+-        {
+-            codestream.set_planar(false);
+-        }
+-        else
+-        {
+-            codestream.set_planar(true);
+-        }
++        if (siz.get_bit_depth(c) != precision || siz.is_signed(c) != frameInfo.isSigned ||
++            siz.get_downsampling(c).x != 1 || siz.get_downsampling(c).y != 1)
++            return;
+     }
++    const size_t destinationSize = width * height * components * storageBytes;
++    if (destinationSize > capacity) return;
++    const int lower = frameInfo.isSigned ? -(1 << (stored - 1)) : 0;
++    const int upper = lower + (1 << stored) - 1;
++    codestream.restrict_input_resolution(0, 0);
++    codestream.set_planar(!codestream.access_cod().is_using_color_transform());
+     codestream.create();
+ 
+-    // Extract the data line by line
+-    ui32 comp_num;
+-    for (uint32_t y = 0; y < sizeAtDecompositionLevel.height; y++)
++    std::vector<size_t> rows(components, 0);
++    for (size_t n = 0; n < height * components; ++n)
+     {
+-        size_t lineStart = y * sizeAtDecompositionLevel.width * frameInfo.componentCount * bytesPerPixel;
+-        if (frameInfo.componentCount == 1)
+-        {
+-            line_buf *line = codestream.pull(comp_num);
+-            if (frameInfo.bitsPerSample <= 8)
+-            {
+-                unsigned char *pOut = (unsigned char *)&(decoded_buffer)[lineStart];
+-                for (size_t x = 0; x < sizeAtDecompositionLevel.width; x++)
+-                {
+-                    int val = line->i32[x];
+-                    pOut[x] = std::max(0, std::min(val, UCHAR_MAX));
+-                }
+-            }
+-            else
+-            {
+-                if (frameInfo.isSigned)
+-                {
+-                    short *pOut = (short *)&(decoded_buffer)[lineStart];
+-                    for (size_t x = 0; x < sizeAtDecompositionLevel.width; x++)
+-                    {
+-                        int val = line->i32[x];
+-                        pOut[x] = std::max(SHRT_MIN, std::min(val, SHRT_MAX));
+-                    }
+-                }
+-                else
+-                {
+-                    unsigned short *pOut = (unsigned short *)&(decoded_buffer)[lineStart];
+-                    for (size_t x = 0; x < sizeAtDecompositionLevel.width; x++)
+-                    {
+-                        int val = line->i32[x];
+-                        pOut[x] = std::max(0, std::min(val, USHRT_MAX));
+-                    }
+-                }
+-            }
+-        }
+-        else
++        ui32 c;
++        line_buf *line = codestream.pull(c);
++        const size_t start = rows[c]++ * width * components + c;
++        unsigned char *out = raw_outinfo->raw_buffer + start * storageBytes;
++        for (size_t x = 0; x < width; ++x)
+         {
+-            for (int c = 0; c < frameInfo.componentCount; c++)
+-            {
+-                line_buf *line = codestream.pull(comp_num);
+-                if (frameInfo.bitsPerSample <= 8)
+-                {
+-                    uint8_t *pOut = &(decoded_buffer)[lineStart] + c;
+-                    for (size_t x = 0; x < sizeAtDecompositionLevel.width; x++)
+-                    {
+-                        int val = line->i32[x];
+-                        pOut[x * frameInfo.componentCount] = std::max(0, std::min(val, UCHAR_MAX));
+-                    }
+-                }
+-                else
+-                {
+-                    if (frameInfo.isSigned)
+-                    {
+-                        short *pOut = (short *)&(decoded_buffer)[lineStart] + c;
+-                        for (size_t x = 0; x < sizeAtDecompositionLevel.width; x++)
+-                        {
+-                            int val = line->i32[x];
+-                            pOut[x * frameInfo.componentCount] = std::max(SHRT_MIN, std::min(val, SHRT_MAX));
+-                        }
+-                    }
+-                    else
+-                    {
+-                        unsigned short *pOut = (unsigned short *)&(decoded_buffer)[lineStart] + c;
+-                        for (size_t x = 0; x < sizeAtDecompositionLevel.width; x++)
+-                        {
+-                            int val = line->i32[x];
+-                            pOut[x * frameInfo.componentCount] = std::max(0, std::min(val, USHRT_MAX));
+-                        }
+-                    }
+-                }
+-            }
++            const unsigned value = unsigned(std::max(lower, std::min(upper, line->i32[x])));
++            unsigned char *p = out + x * components * storageBytes;
++            p[0] = static_cast<unsigned char>(value);
++            if (storageBytes == 2) p[1] = static_cast<unsigned char>(value >> 8);
+         }
+     }
+-
+     raw_outinfo->size_outbuffer = destinationSize;
+-    memcpy(raw_outinfo->raw_buffer, decoded_buffer.data(), sizeof(unsigned char) * raw_outinfo->size_outbuffer);
+ 
+     codestream.close();
+-    decoded_buffer.clear();
+-}
+\ No newline at end of file
++    return;
++}
+diff --git a/Native/Common/OpenJPH/interface/ojph_interface.h b/Native/Common/OpenJPH/interface/ojph_interface.h
+index fcef04b..8add7eb 100644
+--- a/Native/Common/OpenJPH/interface/ojph_interface.h
++++ b/Native/Common/OpenJPH/interface/ojph_interface.h
+@@ -85,5 +85,5 @@ enum EncodeStatus
+     Unknown = -1
+ };
+ 
+-EncodeStatus HTJpeg2000EncodeStream(Htj2k_outdata* htj2k_outinfo, const unsigned char* source, size_t sourceLength, const struct Frameinfo* finfo, ojph::PROGRESSION_ORDER progression_order);
+-void HTJpeg2000DecodeStream(Decoded_outdata* raw_outinfo, const unsigned char* source, size_t sourceLength);
+\ No newline at end of file
++EncodeStatus HTJpeg2000EncodeStream(Htj2k_outdata* output, const unsigned char* source, size_t sourceLength, const Frameinfo* info, ojph::PROGRESSION_ORDER order, size_t capacity, unsigned storageBytes, unsigned shift, bool planar);
++void HTJpeg2000DecodeStream(Decoded_outdata* output, const unsigned char* source, size_t sourceLength, size_t capacity, unsigned storageBytes, unsigned stored, int expectedSign, unsigned expectedComponents);
+diff --git a/Native/Dicom.Imaging.Codec.HtJpeg2000.cpp b/Native/Dicom.Imaging.Codec.HtJpeg2000.cpp
+index 15f2371..b950ff1 100644
+--- a/Native/Dicom.Imaging.Codec.HtJpeg2000.cpp
++++ b/Native/Dicom.Imaging.Codec.HtJpeg2000.cpp
+@@ -30,12 +30,36 @@ extern "C" {
+ 
+ EXPORT_OpenJPH EncodeStatus InvokeHTJ2KEncode(struct Htj2k_outdata* j2c_outinfo, const unsigned char *source, size_t sourceLength, const struct Frameinfo *finfo, ojph::PROGRESSION_ORDER progression_order)
+ {
+-    return HTJpeg2000EncodeStream(j2c_outinfo, source, sourceLength, finfo, progression_order);
++    return HTJpeg2000EncodeStream(j2c_outinfo, source, sourceLength, finfo, progression_order,
++        sourceLength, (finfo->bitsPerSample + 7) / 8, 0, false);
+ }
+ 
+ EXPORT_OpenJPH void InvokeHTJ2KDecode(struct Decoded_outdata* raw_outinfo, const unsigned char* source, size_t sourceLength)
+ {
+-    HTJpeg2000DecodeStream(raw_outinfo, source, sourceLength);
++    HTJpeg2000DecodeStream(raw_outinfo, source, sourceLength, SIZE_MAX, 0, 0, -1, 0);
++}
++
++EXPORT_OpenJPH EncodeStatus InvokeHTJ2KEncodeFrame(Htj2k_outdata* output, const unsigned char* source,
++    size_t length, const Frameinfo* info, ojph::PROGRESSION_ORDER order, size_t capacity,
++    unsigned storageBytes, unsigned shift, unsigned planar)
++{
++    output->size_outbuffer = 0;
++    try {
++        return HTJpeg2000EncodeStream(output, source, length, info, order, capacity, storageBytes, shift, planar != 0);
++    } catch (const std::exception&) {
++        return EncodeStatus::Failed;
++    }
++}
++
++EXPORT_OpenJPH void InvokeHTJ2KDecodeFrame(Decoded_outdata* output, const unsigned char* source,
++    size_t length, size_t capacity, unsigned storageBytes, unsigned stored, int isSigned, unsigned components)
++{
++    output->size_outbuffer = 0;
++    try {
++        HTJpeg2000DecodeStream(output, source, length, capacity, storageBytes, stored, isSigned, components);
++    } catch (const std::exception&) {
++        output->size_outbuffer = 0;
++    }
+ }
+ 
+ 
+@@ -45,4 +69,4 @@ EXPORT_OpenJPH void InvokeHTJ2KDecode(struct Decoded_outdata* raw_outinfo, const
+ 
+ }//Codec
+ }//Imaging
+-}//Dicom
+\ No newline at end of file
++}//Dicom
