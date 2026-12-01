@@ -4,6 +4,8 @@
 //! with the classic JPEG 2000 codestream; only the packet headers and
 //! code-block coder differ.
 
+use std::sync::OnceLock;
+
 use crate::geometry::{CodeBlock, Component};
 use crate::marker::{
     write_cap, write_eoc, write_soc, write_sod, Cod, CodingStyle, MainHeader, QStep, Quantization,
@@ -157,6 +159,7 @@ fn encode_planes(
     irreversible_planes: Vec<Vec<f32>>,
     empty: &[bool],
 ) -> Result<Vec<u8>, String> {
+    let comment = encoder_comment()?;
     let mut irreversible_planes = crate::scratch::Planes(irreversible_planes);
     let levels = options.levels;
     let reversible = options.reversible;
@@ -269,7 +272,7 @@ fn encode_planes(
     write_cap(&mut output, cap);
     cod.write(&mut output);
     quant.write(&mut output);
-    write_com(&mut output, "OpenJPH Ver 0.21.2.");
+    write_com(&mut output, comment);
     // The first Ptlm starts after the marker, Ltlm, Ztlm, Stlm and Ttlm.
     let tlm_lengths = options.insert_tlm.then(|| {
         let first_length = output.len() + 8;
@@ -376,7 +379,22 @@ fn encode_planes(
     Ok(output)
 }
 
-/// Writes the OpenJPH COM marker that names the reference encoder version.
+fn encoder_comment() -> Result<&'static str, String> {
+    const DEFAULT: &str = concat!("radicom-codecs ", env!("CARGO_PKG_VERSION"));
+    static COMMENT: OnceLock<Result<String, &str>> = OnceLock::new();
+    COMMENT
+        .get_or_init(|| match std::env::var("RADICOM_HTJ2K_COM") {
+            Ok(text) if text.is_ascii() && text.len() <= usize::from(u16::MAX) - 4 => Ok(text),
+            Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
+                Err("RADICOM_HTJ2K_COM must contain at most 65531 ASCII bytes")
+            }
+            Err(std::env::VarError::NotPresent) => Ok(DEFAULT.to_owned()),
+        })
+        .as_deref()
+        .map_err(|&error| error.to_owned())
+}
+
+/// Writes the encoder identification in a text COM segment.
 fn write_com(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(&COM.to_be_bytes());
     out.extend_from_slice(&((text.len() + 4) as u16).to_be_bytes());
@@ -1095,6 +1113,48 @@ mod tests {
             mct: components.len() >= 3,
             quality: 0,
             insert_tlm: false,
+        }
+    }
+
+    #[test]
+    fn htj2k_comment_configuration() {
+        const EXPECTED: &str = "RADICOM_TEST_EXPECTED_HTJ2K_COM";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            let mut components = build_components(vec![vec![0; 64]], 8, 8, 8, false, 1).unwrap();
+            let opts = options(&components, true);
+            let encoded = encode(&mut components, &opts).unwrap();
+
+            let mut segment = vec![0xff, 0x64];
+            segment.extend_from_slice(&((expected.len() + 4) as u16).to_be_bytes());
+            segment.extend_from_slice(&[0, 1]);
+            segment.extend_from_slice(expected.as_bytes());
+            assert!(encoded
+                .windows(segment.len())
+                .any(|window| window == segment));
+            return;
+        }
+
+        for override_text in [None, Some("OpenJPH Ver 0.32.0.")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "htj2k::codestream::tests::htj2k_comment_configuration",
+                ])
+                .env(
+                    EXPECTED,
+                    override_text.unwrap_or(concat!("radicom-codecs ", env!("CARGO_PKG_VERSION"))),
+                )
+                .env_remove("RADICOM_HTJ2K_COM");
+            if let Some(text) = override_text {
+                child.env("RADICOM_HTJ2K_COM", text);
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
         }
     }
 

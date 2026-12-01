@@ -73,6 +73,13 @@ global state, use `radicom_codecs::codec_registry()`.
 | HTJ2K Lossless RPCL | `1.2.840.10008.1.2.4.202` | `radicom-codecs-jpeg2000` |
 | HTJ2K Lossy | `1.2.840.10008.1.2.4.203` | `radicom-codecs-jpeg2000` |
 
+HTJ2K writes `radicom-codecs <version>` as its codestream comment. Cargo
+supplies the workspace package version at build time via `CARGO_PKG_VERSION`.
+The standard release version bump in `Cargo.toml` updates the comment in the
+next build. For a byte-for-byte test against a reference encoder, set
+`RADICOM_HTJ2K_COM` in the Rust process environment before its first HTJ2K
+encode. The override accepts up to 65,531 ASCII bytes.
+
 ## Performance
 
 `radicom-bench` measures encode/decode speed per transfer syntax on

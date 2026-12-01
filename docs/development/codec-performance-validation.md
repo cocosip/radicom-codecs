@@ -120,6 +120,11 @@ the end-of-codestream (EOC) marker, including nonzero bytes. Record the DICOM
 file, encapsulated Pixel Data, and codestream sizes independently of codec
 correctness and performance.
 
+Rust's default COM text is `radicom-codecs <version>`. Cargo reads the
+workspace package version at build time. The next build picks up the
+normal `Cargo.toml` version bump. Set `RADICOM_HTJ2K_COM` only in the test
+process environment to align the reference comment.
+
 1. **Benchmark encoding with the shared timing rules.** Give Rust and OpenJPH
    the same raw frames and effective settings for each HTJ2K transfer syntax.
    Time their normal encoder outputs, including any work the implementation
@@ -130,6 +135,9 @@ correctness and performance.
    codestream length and SHA-256, and the location and length of any trailing
    bytes. Use DICOM frame boundaries and the HTJ2K tile-part lengths to locate
    EOC. Record fragment alignment and excess trailing bytes separately.
+   Set `RADICOM_HTJ2K_COM` for the Rust test process to the pinned OpenJPH
+   build's COM text, for example `OpenJPH Ver 0.32.0.`. Compare the original
+   codestreams byte for byte through EOC with that override in effect.
    Investigate malformed boundaries, unexpected trailing data, and
    incompatible codestream settings. Retain the complete DICOM output for
    interoperability checks.
@@ -142,14 +150,27 @@ correctness and performance.
    both decoders. Require byte-identical Pixel Data from the two decoders
    for each codestream, with matching output metadata. Both lossless
    syntaxes must also restore the original pixels exactly. For the lossy
-   syntax, record each encoder's reconstruction error against the source
-   under the agreed settings. HTJ2K interoperability passes on valid structure,
-   cross-decoding, and the applicable pixel checks. Encoded bytes may differ.
+   syntax, calculate `max(abs(decoded_sample - source_sample))` separately
+   for each encoder output. Compare decoder outputs byte for byte with
+   zero tolerance, including for the lossy syntax.
 5. **Run final interoperability on the original DICOM outputs.** Exercise
    both directions with the padding and fragment layout that each encoder
    actually emits. Compare Pixel Data for each file and verify that both
    readers resolve the correct frame boundaries, including multi-frame
    inputs. Apply the regression checks below.
+
+For optimization, freeze the pre-change Rust encoder and decoder, the
+reference build, the input frames, and the effective settings. Compare the
+optimized encoder's codestream through structural EOC with the frozen Rust
+output byte for byte. Record raw hashes and the first differing offset.
+Record any encoder COM difference in historical or unaligned runs separately
+from the comparison using the same COM text. Require byte-identical decoded
+Pixel Data and layout from the frozen and optimized Rust decoders on the
+same codestreams.
+Check DICOM fragment alignment separately. An odd codestream length can
+produce one zero alignment byte after EOC. Any further bytes after EOC are a
+payload regression. A codestream difference requires investigation even if
+both decoders reconstruct the same pixels and pass interoperability.
 
 ## Machine Variation and Retests
 
@@ -986,6 +1007,60 @@ matched through EOC after COM removal, both readers agreed on decoded
 samples and layout, and both lossless syntaxes recovered all 412 source
 frames. Results and individual timings are archived under
 `.interop/htj2k-root-cause/optimization/f133-profile/`.
+
+### Windows x64 reference and interoperability retest, 2026-12-01
+
+The retest used Rust `88d6a8d` and fo-dicom.Codecs `d026cec` with the local
+HTJ2K bridge patch applied to the reference checkout. The pinned revision
+already includes `56a2da0`, which copies exactly the native result out of the
+pooled array before returning the array. The bridge patch also separates
+sample storage width from codestream precision, preserves signed and planar
+input, and retries with the required capacity when a compressed frame exceeds
+the initial output buffer.
+
+Fresh extraction produced 413 frames from 101 files, including all 78 frames
+from the 18 files in the extension directory. The tests used shared,
+normalized frame bytes. Signed RGB was outside the tested syntax attribute
+tables. The two lossy syntaxes excluded palette images.
+
+| Syntax | Comparable frames | Encoded comparison | Decoded comparison |
+| --- | ---: | --- | --- |
+| JPEG 2000 Lossless (.90) | 410 | Identical encapsulated Pixel Data | Exact source recovery |
+| JPEG 2000 Lossy (.91) | 299 | Identical encapsulated Pixel Data | Identical reconstruction |
+| HTJ2K Lossless (.201) | 412 | All complete codestreams differ in COM only | Exact source recovery |
+| HTJ2K Lossless RPCL (.202) | 412 | All complete codestreams differ in COM only | Exact source recovery |
+| HTJ2K Lossy (.203) | 301 | All complete codestreams differ in COM only | Zero Rust/fo-dicom pixel differences, maximum absolute difference from the source 5 |
+
+Both fo-dicom builds and both Rust AVX2 settings agreed on the 709 comparable
+classic configurations. Both fo-dicom builds rejected the same two 3-by-3
+inputs for each classic syntax. Both readers decoded the Rust outputs for
+those four configurations. HTJ2K covered 293 public file/syntax configurations.
+All four encoder/decoder combinations produced identical complete native
+Pixel Data, including DICOM padding, for every HTJ2K configuration. The
+HTJ2K encoder comments carry `OpenJPH Ver 0.32.0.` in the reference and
+`OpenJPH Ver 0.21.2.` in Rust. The complete encapsulated Pixel Data differs
+on every HTJ2K configuration, and all 1,125 codestreams match through EOC
+after removing COM. Decoded layout agreed. Each new HTJ2K frame had either no
+tail or a single zero DICOM alignment byte. The additional 48 layout checks and the cross-decode
+of three historical files with excessive tails also passed. Re-encoding the
+historical sample removed 1,015,088 bytes after EOC for each lossless syntax
+and 438,786 bytes for the lossy syntax. Each new codestream had the same
+structural length as its historical counterpart.
+
+The fo-dicom source suite passed all 75 tests. The stock build failed two of
+those cases by using 16-bit codestream precision for 8-bit and 12-bit stored
+samples. Rust formatting, Clippy, workspace tests, and rustdoc passed. The
+run configuration, extraction manifest, frame hashes, and interoperability
+results are under `.interop/validation-20261201/`. `encoded-byte-exact.tsv`
+records the encapsulated Pixel Data, complete codestream and COM-excluded
+comparisons. `decoded-pixel-data-exact.tsv` records the full native Pixel Data
+hash for each decoder and input.
+
+With `RADICOM_HTJ2K_COM` set to `OpenJPH Ver 0.32.0.`, a fresh run of all 293
+HTJ2K file/syntax configurations matched the complete codestream and
+encapsulated Pixel Data for all 1,125 frames. All four encoder/decoder
+combinations again returned identical native Pixel Data. The matching
+hashes and byte comparisons are in `.interop/validation-20261201/configured-com/`.
 
 ## Running the Checks
 
