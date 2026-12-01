@@ -30,28 +30,28 @@ bytes left by a previous renter. The pinned revision includes the upstream
 fix that copies exactly the native result before returning the rented
 array. [Upstream fix `56a2da0`](https://github.com/Efferent-Health/fo-dicom.Codecs/commit/56a2da0)
 
-The local patch prepares the HTJ2K reference for this validation. It passes
-capacity and sample storage width explicitly to the native bridge, retries
-if the encoder needs a larger output buffer, preserves signed samples and
-planar input, and reconstructs into the declared Bits Stored range.
-Apply it to the pinned source revision and keep its license with the
-patch. [HTJ2K bridge patch](reference-patches/fo-dicom-codecs/d026cec-htj2k.patch)
-· [Upstream license](reference-patches/fo-dicom-codecs/LICENSE.txt)
+The local HTJ2K reference changes span the managed C# codec and its C++
+bridge to OpenJPH. The bridge takes the output capacity and sample storage
+width explicitly, supports signed samples and planar input, and reconstructs
+into the declared Bits Stored range. The managed codec retries with a larger
+buffer when needed. The source appendix contains all four production files
+and the C# regression test. [HTJ2K reference source](reference-sources/fo-dicom-codecs/htj2k.md)
 
-From the radicom-codecs root, point these commands at a clean reference
-checkout. Use a Visual Studio Developer PowerShell with the indicated
-Windows SDK and x64 toolset installed.
+Select the pinned revision in a clean reference checkout.
 
 ```powershell
 $foCodecs = 'D:\Code\dotnet-source\fo-dicom.Codecs'
-$bridgePatch = (Resolve-Path 'docs/development/reference-patches/fo-dicom-codecs/d026cec-htj2k.patch').Path
 git -C $foCodecs switch --detach d026cecda31d5c0946e40e3ae4a4919a06260a66
 if ($LASTEXITCODE -ne 0) { throw 'Unable to select the reference revision.' }
-git -C $foCodecs apply --check $bridgePatch
-if ($LASTEXITCODE -ne 0) { throw 'The patch does not apply to this checkout.' }
-git -C $foCodecs apply $bridgePatch
-if ($LASTEXITCODE -ne 0) { throw 'Unable to apply the HTJ2K patch.' }
+```
 
+Replace the four production files with their full contents from the source
+appendix using the listed checkout-relative paths. For an existing reference
+checkout, compare those files against the appendix before reusing it. Use a
+Visual Studio Developer PowerShell with the indicated Windows SDK and x64
+toolset installed for the native build.
+
+```powershell
 $nativeProject = Join-Path $foCodecs 'Native/Windows64/build_x64/Dicom.Native.vcxproj'
 msbuild $nativeProject /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /p:VCToolsVersion=14.44.35207 /p:WindowsTargetPlatformVersion=10.0.26100.0
 if ($LASTEXITCODE -ne 0) { throw 'The reference native build failed.' }
@@ -59,14 +59,13 @@ $nativeDll = Join-Path $foCodecs 'Native/Windows64/build_x64/bin/x64/Release/Dic
 Get-FileHash $nativeDll -Algorithm SHA256
 ```
 
-For an already patched checkout, validate it with
-`git -C $foCodecs apply --reverse --check $bridgePatch` before building.
 Build the public reference harness in Release from that checkout's
 `Codec/*.cs` with .NET 10, fo-dicom 5.2.6,
 CommunityToolkit.HighPerformance 8.4.0 and unsafe code enabled. Stage the
 rebuilt native DLL next to the harness and register `NativeTranscoderManager`.
-The patched managed HTJ2K codec and native library are a matched pair.
-Record the source revision, patch hash, DLL hash and build options.
+Use the managed HTJ2K codec and native library from the same source snapshot.
+Record the base revision, the four production file hashes, the DLL hash and
+the build options.
 
 Locate structural EOC before measuring the tail. An odd codestream length
 requires one zero DICOM alignment byte. A larger tail or a nonzero
@@ -1038,10 +1037,10 @@ the classification inconclusive. The release timing DLL SHA-256 was
 Raw measurements and classifications are in
 `.interop/htj2k-root-cause/optimization/encode-stages/`.
 
-#### Classic JPEG 2000 before and after the local fo-dicom HTJ2K patch
+#### Classic JPEG 2000 before and after the local fo-dicom HTJ2K changes
 
 The 2026-11-30 Windows x64 A/B run compared fo-dicom.Codecs `d026cec`
-with that revision plus the local HTJ2K patch. Verification against Git
+with that revision plus the local HTJ2K changes. Verification against Git
 covered 402 managed and native source and project files. The four changed
 production files belong to the HTJ2K managed codec, native bridge and
 OpenJPH interface. Both native DLLs were built with MSVC 14.44.35207 and
@@ -1122,12 +1121,7 @@ frames. Results and individual timings are archived under
 ### Windows x64 reference and interoperability retest, 2026-12-01
 
 The retest used Rust `88d6a8d` and fo-dicom.Codecs `d026cec` with the local
-HTJ2K bridge patch applied to the reference checkout. The pinned revision
-already includes `56a2da0`, which copies exactly the native result out of the
-pooled array before returning the array. The bridge patch also separates
-sample storage width from codestream precision, preserves signed and planar
-input, and retries with the required capacity when a compressed frame exceeds
-the initial output buffer.
+HTJ2K changes described in the reference build section.
 
 Fresh extraction produced 413 frames from 101 files, including all 78 frames
 from the 18 files in the extension directory. The tests used shared,
