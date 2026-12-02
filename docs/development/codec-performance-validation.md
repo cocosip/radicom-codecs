@@ -37,10 +37,11 @@ into the declared Bits Stored range. The managed codec retries with a larger
 buffer when needed. The source appendix contains all four production files
 and the C# regression test. [HTJ2K reference source](reference-sources/fo-dicom-codecs/htj2k.md)
 
-Select the pinned revision in a clean reference checkout.
+Enter the location of a clean fo-dicom.Codecs checkout and select the pinned
+revision.
 
 ```powershell
-$foCodecs = 'D:\Code\dotnet-source\fo-dicom.Codecs'
+$foCodecs = (Resolve-Path -LiteralPath (Read-Host 'fo-dicom.Codecs checkout') -ErrorAction Stop).Path
 git -C $foCodecs switch --detach d026cecda31d5c0946e40e3ae4a4919a06260a66
 if ($LASTEXITCODE -ne 0) { throw 'Unable to select the reference revision.' }
 ```
@@ -119,7 +120,9 @@ OpenJPEG (Rust/reference < `1.00`). With AVX2 disabled, Rust may take up to
   architecture, toolchains, source revisions, native-library build options,
   and active SIMD paths. Pin both to the same logical CPU and verify that each
   codec, including the native library, uses one worker.
-- For separate-process measurements, time one implementation per process.
+- Use [interleaved timing](#interleaved-timing-on-a-shared-machine) for the
+  Rust and reference comparison. For separate-process diagnostics, time one
+  implementation per process.
   Finish its entire series and let the process exit before starting the other
   implementation. Keep the case order, warm-up, and iteration counts equal.
   Run builds, tests, data
@@ -141,11 +144,10 @@ OpenJPEG (Rust/reference < `1.00`). With AVX2 disabled, Rust may take up to
 
 ### Interleaved timing on a shared machine
 
-When other applications run on the test machine, use one worker process and
-pin it to one logical CPU. Load both the C/C++ reference adapter and the Rust
-adapter into that process. Invoke them synchronously from the same thread,
-one at a time. Warm up both sides and verify their output hashes before each
-case. Pass the same preloaded input and operation count to both sides of
+Use one worker process and pin it to one logical CPU. Load both the reference
+and Rust adapters into that process. Invoke them synchronously from the same
+thread, one at a time. Before each case, warm up both sides and verify their
+output hashes. Pass the same preloaded input and operation count to both sides of
 each pair. Start with a target batch length of about 20 ms for the slower
 implementation, or one operation when a frame takes longer. Reverse the
 starting side between consecutive batches and independent rounds. Use
@@ -1217,15 +1219,20 @@ in the full-run results. Per-pair data is in
 
 ## Running the Checks
 
+See the [2026-12-01 Windows x64 comparison](codec-performance-results-2026-12-01.md)
+for measured codec timings, binary comparisons, and interoperability
+results against the pinned fo-dicom.Codecs source.
+
 Follow the [fo-dicom.Codecs reference build](#fo-dicomcodecs-reference-build)
 to prepare the matching managed and native code. Pass the reference source
-directory and the paths of any additional DICOM test
-directories to the local validation harness. The caller chooses the number,
-names, and locations of the additional directories for each run. Record each
-input path and its corpus identifier in the local run configuration. Prepare
-the frame manifest and buffers described above and share them between both
-implementations. External-reference harnesses and private corpora are maintained
-locally and require setup on each machine.
+directory and any additional DICOM test directories to the local validation
+harness at runtime. The caller chooses the number and locations of the
+additional directories for each run. Record absolute paths in the local run
+configuration. Use corpus identifiers and repository-relative paths in
+published reports and examples. Prepare the frame manifest and buffers
+described above and share them between both implementations. External-reference
+harnesses and private corpora are maintained locally and require setup on each
+machine.
 
 The repository provides portable regression checks for every codec family.
 Run them from the repository root.

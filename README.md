@@ -82,30 +82,29 @@ encode. The override accepts up to 65,531 ASCII bytes.
 
 ## Performance
 
-`radicom-bench` measures encode/decode speed per transfer syntax on
-deterministic synthetic images (`--corpus` switches to real `.dcm` files).
-Median encode and decode on the 512x512 signed 16-bit CT image, on one Intel
-Core Ultra 9 185H / Windows 11 machine, release build, 2026-11-26:
+`radicom-bench` measures encode and decode throughput per transfer syntax on
+deterministic synthetic images. It also accepts local uncompressed DICOM files
+with `--corpus`. The table shows the December 2, 2026 Release measurements on
+a 512x512 signed 16-bit CT image with an Intel Core Ultra 9 185H and Windows 11.
 
 | Transfer syntax | Encode MB/s | Ratio | Decode MB/s |
-|---|---|---|---|
-| RLE Lossless | 210.1 | 0.84 | 371.4 |
-| JPEG Lossless Process 14 | 56.1 | 0.71 | 45.0 |
-| JPEG Lossless Process 14 SV1 | 57.9 | 0.71 | 42.0 |
-| JPEG-LS Lossless | 12.2 | 0.64 | 12.4 |
-| JPEG-LS Near-Lossless | 11.6 | 0.50 | 12.2 |
-| JPEG 2000 Lossless | 9.2 | 0.64 | 8.7 |
-| JPEG 2000 Lossy | 8.4 | 0.06 | 46.5 |
-| HTJ2K Lossless | 81.8 | 0.65 | 114.6 |
-| HTJ2K Lossless RPCL | 82.9 | 0.65 | 116.5 |
-| HTJ2K Lossy | 71.2 | 0.67 | 92.7 |
+| --- | ---: | ---: | ---: |
+| RLE Lossless | 359.9 | 0.84 | 1123.4 |
+| JPEG Lossless Process 14 | 257.0 | 0.71 | 333.9 |
+| JPEG Lossless Process 14 SV1 | 264.0 | 0.71 | 315.6 |
+| JPEG-LS Lossless | 110.2 | 0.64 | 104.7 |
+| JPEG-LS Near-Lossless | 93.2 | 0.50 | 102.8 |
+| JPEG 2000 Lossless | 12.0 | 0.64 | 13.9 |
+| JPEG 2000 Lossy | 11.6 | 0.06 | 84.3 |
+| HTJ2K Lossless | 294.9 | 0.65 | 375.3 |
+| HTJ2K Lossless RPCL | 279.1 | 0.65 | 406.2 |
+| HTJ2K Lossy | 261.7 | 0.67 | 355.5 |
 
-Sequential JPEG needs 8-bit (Process 1) or 8/12-bit (Process 2/4) samples, so it
-does not apply to this 16-bit image. MB/s is raw pixel bytes per second;
-`ratio` is compressed bytes over raw bytes. These are machine-specific snapshot
-numbers, not guarantees: see
-[docs/development/compression-benchmark.md](docs/development/compression-benchmark.md)
-for the full matrix, the method and the caveats.
+Sequential JPEG has no row for this 16-bit image. MB/s uses raw pixel bytes
+per second. The ratio divides encoded frame payload bytes by raw pixel bytes.
+
+- [Compression-speed benchmark](docs/development/compression-benchmark.md) covers the five-image matrix and timing protocol.
+- [fo-dicom.Codecs benchmark and interoperability report](docs/development/codec-performance-results-2026-12-01.md) covers real DICOM inputs, byte comparisons, and same-core timing.
 
 ## Workspace layout
 
