@@ -21,11 +21,11 @@ utility and is `publish = false`: it is installed from the repository
 (`cargo install --path crates/radicom-codecs-tool`) and is never a crates.io
 release artifact.
 
-The workspace release version is `0.3.1`, including every internal dependency
-pin. It targets `radicom 0.3.1`; the previous `0.3.0` release used `radicom 0.3.0`.
-Consumers upgrading from `0.2` must also update their direct `radicom` dependency
-to `0.3.1` (or a newer `0.3` release) because core types and the global registry
-are versioned together. Publish this release with the `v0.3.1` tag after the
+The workspace release version is `0.4.0`, including every internal dependency
+pin. It targets `radicom 0.4.0`; the previous `0.3.1` release used `radicom 0.3.1`.
+Consumers upgrading from `0.3` must also update their direct `radicom` dependency
+to `0.4.0` (or a newer `0.4` release) because core types and the global registry
+are versioned together. Publish this release with the `v0.4.0` tag after the
 checks below pass. Existing crate versions cannot be overwritten, and the
 publish job skips versions that already exist.
 
@@ -70,10 +70,11 @@ $env:RUSTDOCFLAGS = '-D warnings'
 cargo doc --workspace --all-features --no-deps
 cargo +1.89.0 check --workspace --all-features
 # Every published crate must ship LICENSE and README.md with valid metadata.
-# `--list` also works before new internal dependency versions are published.
+# `--list --allow-dirty` also works before new internal dependency versions are
+# published and after the version bump has modified the working tree.
 foreach ($pkg in 'radicom-codecs-rle','radicom-codecs-jpeg','radicom-codecs-jpeg-ls',
                  'radicom-codecs-jpeg2000','radicom-codecs') {
-    cargo package -p $pkg --list
+    cargo package -p $pkg --list --allow-dirty
 }
 ```
 
