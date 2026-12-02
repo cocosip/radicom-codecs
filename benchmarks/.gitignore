@@ -1,0 +1,9 @@
+/target/
+**/bin/
+**/obj/
+*.obj
+*.lib
+*.exp
+*.dll
+*.exe
+*.pdb

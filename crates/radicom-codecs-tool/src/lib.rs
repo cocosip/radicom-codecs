@@ -223,7 +223,8 @@ pub fn compress(
 /// way the fo-dicom reference tool pre-classifies them, so no partial or failed
 /// file is written. Only the JPEG sequential family has a shape matrix worth
 /// rejecting up front; every other target reports its own error.
-fn unsupported_reason(target: &TargetFormat, pixel: &PixelDataRef<'_>) -> Option<String> {
+/// Explains when the target syntax cannot represent the source pixel layout.
+pub fn unsupported_reason(target: &TargetFormat, pixel: &PixelDataRef<'_>) -> Option<String> {
     let process2_4 = target.suffix == "jpeg_process2_4";
     if !process2_4 && target.suffix != "jpeg_baseline" {
         return None;

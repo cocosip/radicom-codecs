@@ -1219,6 +1219,9 @@ in the full-run results. Per-pair data is in
 
 ## Running the Checks
 
+Use the [standalone codec benchmark](../../benchmarks/README.md) to reproduce
+Rust and C/C++ frame comparisons on the fixed de-identified DICOM fixtures.
+
 See the [2026-12-01 Windows x64 comparison](codec-performance-results-2026-12-01.md)
 for measured codec timings, binary comparisons, and interoperability
 results against the pinned fo-dicom.Codecs source.
