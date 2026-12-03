@@ -616,9 +616,12 @@ mod tests {
                         frame_len: length * 3,
                         ybr422: false,
                     };
+                    // `Layout::write` receives level-shifted samples, so the
+                    // plane space is [-limit, limit - 1] for both signednesses;
+                    // only the unsigned output adds the shift back.
                     let limit = 1 << (stored - 1);
-                    let low = if signed { -limit } else { 0 };
-                    let high = low + 2 * limit - 1;
+                    let low = -limit;
+                    let high = limit - 1;
                     let planes: Vec<Vec<i32>> = (0..3)
                         .map(|_| {
                             (0..length)
