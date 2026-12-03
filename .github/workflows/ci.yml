@@ -27,7 +27,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # ubuntu-24.04-arm is the GitHub-hosted AArch64 runner. It is the only
+        # place the NEON kernels in the JPEG and JPEG 2000 crates actually run,
+        # so it is a required member of this matrix, not an extra.
+        os: [ubuntu-latest, windows-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
 
@@ -52,10 +55,39 @@ jobs:
       - name: Test (all features)
         run: cargo test --workspace --all-features
 
+      # AArch64 always has NEON, so the vector kernels hide the scalar paths on
+      # that machine. Re-run the codecs with the kill switch to keep the
+      # scalar code covered on the architecture that has a vector backend.
+      - name: Test (all features, JPEG 2000 vector kernels disabled)
+        if: runner.arch == 'ARM64'
+        run: cargo test --all-features -p radicom-codecs-jpeg2000 -p radicom-codecs
+        env:
+          RADICOM_J2K_SIMD: "0"
+
       - name: Docs
         run: cargo doc --workspace --all-features --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"
+
+  cross-check:
+    name: cross-check (aarch64)
+    # Compiles every target, including the AArch64-only NEON kernels and their
+    # tests, from an x86 host so a broken ARM build is caught without waiting
+    # for the ARM runner. It runs on the MSRV toolchain so the combination that
+    # actually matters (oldest supported Rust x AArch64 intrinsics) is checked
+    # too. This does not execute anything.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.89.0
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check (aarch64, all targets)
+        run: cargo check --workspace --all-features --all-targets --target aarch64-unknown-linux-gnu
 
   msrv:
     name: msrv (1.89)

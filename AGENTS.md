@@ -22,6 +22,16 @@ cargo test --workspace --all-features
 cargo doc --workspace --all-features --no-deps
 ```
 
+The JPEG and JPEG 2000 crates carry hand-written AVX2 kernels for x86-64 and NEON
+kernels for AArch64; every kernel must stay bit-exact against its scalar twin.
+CI runs the full suite on `ubuntu-24.04-arm`, and `cross-check` type-checks the
+AArch64 build from an x86 host. Locally, before pushing a change that touches a
+kernel, run the cross-target check as well:
+
+```powershell
+cargo check --workspace --all-targets --all-features --target aarch64-unknown-linux-gnu
+```
+
 Use `cargo test -p <crate>` for a focused iteration, or install the local CLI
 with `cargo install --path crates/radicom-codecs-tool`. The supported MSRV is
 Rust 1.89; verify compatibility with `cargo check --workspace --all-features`
