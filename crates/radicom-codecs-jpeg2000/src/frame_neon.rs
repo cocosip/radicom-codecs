@@ -599,59 +599,6 @@ mod tests {
     }
 
     #[test]
-    fn neon_rgb8_packing_matches_scalar_for_every_tail_length() {
-        let mut rng = Lcg(0x9b1d_0003);
-        for length in 0..=70usize {
-            for signed in [false, true] {
-                for stored in [5u8, 7, 8] {
-                    let layout = Layout {
-                        width: length,
-                        height: 1,
-                        bits_allocated: 8,
-                        bits_stored: stored,
-                        components: 3,
-                        planar: 0,
-                        signed,
-                        pi: PhotometricInterpretation::Rgb,
-                        frame_len: length * 3,
-                        ybr422: false,
-                    };
-                    // `Layout::write` receives level-shifted samples, so the
-                    // plane space is [-limit, limit - 1] for both signednesses;
-                    // only the unsigned output adds the shift back.
-                    let limit = 1 << (stored - 1);
-                    let low = -limit;
-                    let high = limit - 1;
-                    let planes: Vec<Vec<i32>> = (0..3)
-                        .map(|_| {
-                            (0..length)
-                                .map(|index| match index % 11 {
-                                    3 => i32::MAX,
-                                    7 => i32::MIN,
-                                    _ => rng.sample(low - 3, high + 3),
-                                })
-                                .collect()
-                        })
-                        .collect();
-                    let shift = if signed { 0 } else { limit };
-                    let expected: Vec<u8> = (0..length)
-                        .flat_map(|column| {
-                            planes
-                                .iter()
-                                .map(move |plane| (plane[column].clamp(low, high) + shift) as u8)
-                        })
-                        .collect();
-                    assert_eq!(
-                        layout.write(&planes).unwrap(),
-                        expected,
-                        "length={length}, stored={stored}, signed={signed}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn neon_normalized_mono16_matches_the_scalar_conversion() {
         let mut rng = Lcg(0x16b1_0004);
         for length in [0, 1, 15, 16, 17, 31, 32, 33, 70] {

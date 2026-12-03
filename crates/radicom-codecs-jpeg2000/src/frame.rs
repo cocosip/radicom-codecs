@@ -1432,6 +1432,60 @@ mod tests {
         }
     }
 
+    /// `write` receives level-shifted samples, so the plane space is
+    /// `[-limit, limit - 1]` for both signednesses and only the unsigned output
+    /// adds the shift back. This sweep stays arch-neutral on purpose: the vector
+    /// backends pack whole groups of sixteen pixels and the tail here covers
+    /// every remainder, so both the SSE4.1 and the NEON kernels share the check.
+    #[test]
+    fn rgb8_packing_matches_the_level_shifted_range_at_every_tail_length() {
+        for length in 0..=70usize {
+            for signed in [false, true] {
+                for stored in [5u8, 7, 8] {
+                    let layout = Layout {
+                        width: length,
+                        height: 1,
+                        bits_allocated: 8,
+                        bits_stored: stored,
+                        components: 3,
+                        planar: 0,
+                        signed,
+                        pi: PhotometricInterpretation::Rgb,
+                        frame_len: length * 3,
+                        ybr422: false,
+                    };
+                    let limit = 1i32 << (stored - 1);
+                    let low = -limit;
+                    let high = limit - 1;
+                    let span = 4 * limit as usize + 5;
+                    // Sweep below, inside, and above the centred range, plus the
+                    // `i32` extremes where the clamp is the only bound.
+                    let sample = |channel: usize, index: usize| match index % 13 {
+                        3 => i32::MAX,
+                        7 => i32::MIN,
+                        _ => ((index * 37 + channel * 101) % span) as i32 - 2 * limit - 2,
+                    };
+                    let planes: Vec<Vec<i32>> = (0..3)
+                        .map(|channel| (0..length).map(|index| sample(channel, index)).collect())
+                        .collect();
+                    let shift = if signed { 0 } else { limit };
+                    let expected: Vec<u8> = (0..length)
+                        .flat_map(|column| {
+                            planes
+                                .iter()
+                                .map(move |plane| (plane[column].clamp(low, high) + shift) as u8)
+                        })
+                        .collect();
+                    assert_eq!(
+                        layout.write(&planes).unwrap(),
+                        expected,
+                        "length={length}, stored={stored}, signed={signed}"
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn ht_mono_stripes_match_full_plane_at_internal_and_bottom_edges() {
