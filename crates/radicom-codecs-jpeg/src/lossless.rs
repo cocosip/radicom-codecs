@@ -6,6 +6,10 @@ use super::huffman::HuffmanTable;
 use super::marker::{check_trailing, Marker, MarkerReader, MarkerWriter};
 use super::sequential::FrameExpectation;
 
+#[cfg(target_arch = "aarch64")]
+#[path = "lossless_neon.rs"]
+mod neon;
+
 /// One built lossless DC Huffman table: symbol counts, symbol values and the
 /// derived code table.
 type DcTable = (Vec<u8>, Vec<u8>, HuffmanTable);
@@ -925,8 +929,8 @@ fn decode_shared_dc<const N: usize, const PREFIX: u8, const ENTRIES: usize>(
     let max = (1i32 << precision) - 1;
     let mut above = [1i32 << (precision - 1); N];
     let mut previous_row: &[u16] = &[];
-    #[cfg(target_arch = "x86_64")]
-    let vector_mono = N == 1 && predictor == 1 && std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let vector_mono = N == 1 && predictor == 1 && crate::simd_available();
     for (y, row) in samples.chunks_exact_mut(width * N).enumerate() {
         let mut index = 0;
         while index < row.len() {
@@ -961,17 +965,19 @@ fn decode_shared_dc<const N: usize, const PREFIX: u8, const ENTRIES: usize>(
                 index += 1;
             }
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if vector_mono {
-            // SAFETY: The feature check above guards the row kernel.
-            unsafe { reconstruct_left_mono(row, above[0] as u16, max as u16) }.map_err(
-                |index| {
-                    format!(
-                        "JPEG lossless sample is outside the declared precision at pixel {}, component 0",
-                        y * width + index
-                    )
-                },
-            )?;
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: The feature check above guards the AVX2 row kernel.
+            let result = unsafe { reconstruct_left_mono(row, above[0] as u16, max as u16) };
+            #[cfg(target_arch = "aarch64")]
+            let result = neon::reconstruct_left_mono_neon(row, above[0] as u16, max as u16);
+            result.map_err(|index| {
+                format!(
+                    "JPEG lossless sample is outside the declared precision at pixel {}, component 0",
+                    y * width + index
+                )
+            })?;
             above[0] = i32::from(row[0]);
             continue;
         }

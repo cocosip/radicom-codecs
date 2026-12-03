@@ -14,6 +14,10 @@ use super::huffman::{HuffmanEncoder, HuffmanTable};
 use super::marker::{check_trailing, Marker, MarkerReader, MarkerWriter};
 use std::sync::LazyLock;
 
+#[cfg(target_arch = "aarch64")]
+#[path = "sequential_neon.rs"]
+mod neon;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SequentialFrame {
     pub(crate) width: usize,
@@ -1332,7 +1336,18 @@ fn decode_scan<T: DecodedSample>(
         // SAFETY: both target features are available on this CPU.
         return unsafe { decode_scan_x86(data, start, scan, frame, q, restart_interval, samples) };
     }
-    decode_scan_inner::<false, T>(data, start, scan, frame, q, restart_interval, samples)
+    // NEON is baseline on AArch64, so its SIMD interleave is always selected.
+    // BMI2 has no AArch64 counterpart, so the entropy decode stays scalar and
+    // the const parameter only picks the interleave kernel.
+    decode_scan_inner::<{ cfg!(target_arch = "aarch64") }, T>(
+        data,
+        start,
+        scan,
+        frame,
+        q,
+        restart_interval,
+        samples,
+    )
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1350,7 +1365,7 @@ unsafe fn decode_scan_x86<T: DecodedSample>(
 }
 
 #[inline(always)]
-fn decode_scan_inner<const AVX2: bool, T: DecodedSample>(
+fn decode_scan_inner<const SIMD: bool, T: DecodedSample>(
     data: &[u8],
     start: usize,
     scan: &[(u8, &HuffmanTable, &HuffmanTable)],
@@ -1555,7 +1570,7 @@ fn decode_scan_inner<const AVX2: bool, T: DecodedSample>(
                 let start = my * 8 * stride + mx * mcu_width * 3;
                 let output = &mut samples[start..start + 7 * stride + mcu_width * 3];
                 #[cfg(target_arch = "x86_64")]
-                if AVX2 {
+                if SIMD {
                     // SAFETY: The AVX2 scan entry point already checked CPU
                     // support, and the output has eight writable MCU rows.
                     unsafe {
@@ -1580,19 +1595,49 @@ fn decode_scan_inner<const AVX2: bool, T: DecodedSample>(
                     }
                     continue;
                 }
-                for dy in 0..8 {
-                    let start = dy * stride;
-                    for (dx, pixel) in output[start..start + mcu_width * 3]
-                        .as_chunks_mut::<3>()
-                        .0
-                        .iter_mut()
-                        .enumerate()
-                    {
-                        let luma = dy * 8 + dx % 8;
-                        let chroma = dy * 8 + (dx >> usize::from(is_422));
-                        *pixel = [blocks[dx / 8][luma], blocks[2][chroma], blocks[3][chroma]]
-                            .map(T::from_word);
+                #[cfg(target_arch = "aarch64")]
+                if SIMD {
+                    // SAFETY: NEON is part of the AArch64 baseline, and the
+                    // output has eight writable MCU rows.
+                    unsafe {
+                        if is_422 {
+                            neon::interleave_mcu_neon::<0, T>(
+                                [&blocks[0], &blocks[2], &blocks[3]],
+                                output,
+                                stride,
+                            );
+                            neon::interleave_mcu_neon::<1, T>(
+                                [&blocks[1], &blocks[2], &blocks[3]],
+                                &mut output[24..],
+                                stride,
+                            );
+                        } else {
+                            neon::interleave_mcu_neon::<2, T>(
+                                [&blocks[0], &blocks[2], &blocks[3]],
+                                output,
+                                stride,
+                            );
+                        }
                     }
+                    continue;
+                }
+                if is_422 {
+                    interleave_mcu_scalar::<0, T>(
+                        [&blocks[0], &blocks[2], &blocks[3]],
+                        &mut *output,
+                        stride,
+                    );
+                    interleave_mcu_scalar::<1, T>(
+                        [&blocks[1], &blocks[2], &blocks[3]],
+                        &mut output[24..],
+                        stride,
+                    );
+                } else {
+                    interleave_mcu_scalar::<2, T>(
+                        [&blocks[0], &blocks[2], &blocks[3]],
+                        &mut *output,
+                        stride,
+                    );
                 }
                 continue;
             }
@@ -1667,6 +1712,36 @@ fn decode_scan_inner<const AVX2: bool, T: DecodedSample>(
     }
     bits.align_to_byte();
     Ok(bits.position())
+}
+
+/// Scalar twin of `interleave_mcu_avx2` and `interleave_mcu_neon`: writes the
+/// eight pixels of one MCU row segment. `CHROMA_HALF` selects which half of a
+/// 4:2:2 MCU row is written (0 = first, 1 = second) and is ignored for 4:4:4
+/// (`2`), where the planes already carry one chroma sample per pixel.
+#[inline]
+fn interleave_mcu_scalar<const CHROMA_HALF: u8, T: DecodedSample>(
+    planes: [&[u16; 64]; 3],
+    output: &mut [T],
+    stride: usize,
+) {
+    for dy in 0..8 {
+        let start = dy * stride;
+        for (dx, pixel) in output[start..start + 24]
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let luma = dy * 8 + dx;
+            let chroma = dy * 8
+                + match CHROMA_HALF {
+                    0 => dx / 2,
+                    1 => 4 + dx / 2,
+                    _ => dx,
+                };
+            *pixel = [planes[0][luma], planes[1][chroma], planes[2][chroma]].map(T::from_word);
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

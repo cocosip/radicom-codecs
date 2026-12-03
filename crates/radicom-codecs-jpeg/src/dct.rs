@@ -50,10 +50,10 @@ pub(crate) fn scaled_table(base: &[u8; 64], quality: u32, max_qval: u16) -> [u16
 /// samples, 1 for 12-bit) exactly as `jfdctint.c` does.
 #[cfg(test)]
 fn islow_forward(input: &[i32; 64], precision: u8) -> [i32; 64] {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: The feature check guards the AVX2 kernel.
-        return unsafe { avx2::forward(input, precision) };
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if crate::simd_available() {
+        // SAFETY: The availability check guards the vector kernel.
+        return unsafe { simd::forward(input, precision) };
     }
     islow_forward_scalar(input, precision)
 }
@@ -212,19 +212,19 @@ impl ForwardQuantizer {
 
     #[cfg(test)]
     fn quantize(&self, coefficients: &[i32; 64]) -> [i32; 64] {
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: The feature check guards the AVX2 kernel.
-            return unsafe { avx2::quantize(coefficients, self) };
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if crate::simd_available() {
+            // SAFETY: The availability check guards the vector kernel.
+            return unsafe { simd::quantize(coefficients, self) };
         }
         std::array::from_fn(|i| self.quantize_one(i, coefficients[i]))
     }
 
     pub(crate) fn transform(&self, samples: &[i32; 64], precision: u8) -> ([i32; 64], u64) {
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: The feature check guards the AVX2 kernel.
-            return unsafe { avx2::forward_quantized(samples, precision, self) };
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if crate::simd_available() {
+            // SAFETY: The availability check guards the vector kernel.
+            return unsafe { simd::forward_quantized(samples, precision, self) };
         }
         let coefficients = islow_forward_scalar(samples, precision);
         let quantized = std::array::from_fn(|i| self.quantize_one(i, coefficients[i]));
@@ -304,9 +304,14 @@ macro_rules! inverse_butterfly {
     }};
 }
 
+// One vector module name per architecture, so the dispatch sites above and
+// below stay architecture-neutral.
 #[cfg(target_arch = "x86_64")]
 #[path = "dct_avx2.rs"]
-mod avx2;
+mod simd;
+#[cfg(target_arch = "aarch64")]
+#[path = "dct_neon.rs"]
+mod simd;
 
 pub(crate) trait DecodedSample: Copy + Default {
     fn from_word(value: u16) -> Self;
@@ -316,6 +321,16 @@ pub(crate) trait DecodedSample: Copy + Default {
 
     #[cfg(target_arch = "x86_64")]
     unsafe fn load_row(input: *const Self) -> std::arch::x86_64::__m128i;
+
+    /// AArch64 twin of [`DecodedSample::store_row`]: writes the eight samples
+    /// held by a 128-bit NEON register.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn store_row_neon(output: *mut Self, values: std::arch::aarch64::uint16x8_t);
+
+    /// AArch64 twin of [`DecodedSample::load_row`]: reads eight samples into
+    /// the low half of a 128-bit NEON register.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn load_row_neon(input: *const Self) -> std::arch::aarch64::uint16x8_t;
 }
 
 impl DecodedSample for u16 {
@@ -335,6 +350,19 @@ impl DecodedSample for u16 {
     #[inline]
     unsafe fn load_row(input: *const Self) -> std::arch::x86_64::__m128i {
         unsafe { std::arch::x86_64::_mm_loadu_si128(input.cast()) }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn store_row_neon(output: *mut Self, values: std::arch::aarch64::uint16x8_t) {
+        // SAFETY: The caller reserves eight writable sample slots.
+        unsafe { std::arch::aarch64::vst1q_u16(output.cast(), values) }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn load_row_neon(input: *const Self) -> std::arch::aarch64::uint16x8_t {
+        unsafe { std::arch::aarch64::vld1q_u16(input.cast()) }
     }
 }
 
@@ -358,6 +386,21 @@ impl DecodedSample for u8 {
         use std::arch::x86_64::{_mm_loadl_epi64, _mm_setzero_si128, _mm_unpacklo_epi8};
         unsafe { _mm_unpacklo_epi8(_mm_loadl_epi64(input.cast()), _mm_setzero_si128()) }
     }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn store_row_neon(output: *mut Self, values: std::arch::aarch64::uint16x8_t) {
+        use std::arch::aarch64::{vqmovn_u16, vst1_u8};
+        // SAFETY: The caller reserves eight writable byte samples.
+        unsafe { vst1_u8(output.cast(), vqmovn_u16(values)) }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn load_row_neon(input: *const Self) -> std::arch::aarch64::uint16x8_t {
+        use std::arch::aarch64::{vld1_u8, vmovl_u8};
+        unsafe { vmovl_u8(vld1_u8(input.cast())) }
+    }
 }
 
 impl DecodedSample for [u8; 2] {
@@ -377,6 +420,20 @@ impl DecodedSample for [u8; 2] {
     #[inline]
     unsafe fn load_row(input: *const Self) -> std::arch::x86_64::__m128i {
         unsafe { std::arch::x86_64::_mm_loadu_si128(input.cast()) }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn store_row_neon(output: *mut Self, values: std::arch::aarch64::uint16x8_t) {
+        // SAFETY: The caller reserves eight writable words. AArch64 is
+        // little-endian, so the word lanes hold the same bytes as the x86 path.
+        unsafe { std::arch::aarch64::vst1q_u16(output.cast(), values) }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn load_row_neon(input: *const Self) -> std::arch::aarch64::uint16x8_t {
+        unsafe { std::arch::aarch64::vld1q_u16(input.cast()) }
     }
 }
 
@@ -411,10 +468,10 @@ pub(crate) fn inverse<T: DecodedSample>(
     output: &mut BlockOutput<'_, T>,
 ) {
     let pass_bits = if precision == 8 { 2 } else { 1 };
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: The feature check guards the AVX2 kernel.
-        if unsafe { avx2::inverse(input, pass_bits, count, precision, output) } {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if crate::simd_available() {
+        // SAFETY: The availability check guards the vector kernel.
+        if unsafe { simd::inverse(input, pass_bits, count, precision, output) } {
             return;
         }
     }

@@ -12,6 +12,13 @@ use super::dct::DecodedSample;
 use super::marker::{Marker, MarkerWriter};
 use radicom::pixel::photometric::PhotometricInterpretation;
 
+/// AArch64 twin of the AVX2 kernels kept inline below. NEON is part of the
+/// AArch64 baseline, so the module needs neither feature detection nor
+/// `#[target_feature]`.
+#[cfg(target_arch = "aarch64")]
+#[path = "color_neon.rs"]
+mod neon;
+
 /// The `J_COLOR_SPACE` libjpeg ends up using for fo-dicom's encoder input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JpegColorSpace {
@@ -94,29 +101,44 @@ const ADOBE_APP14_RGB: [u8; 12] = [
 /// `rgb_ycc_convert`). The input is converted in place, leaving Y, Cb and Cr in
 /// the three interleaved components, exactly as the native encoder sees them.
 pub(crate) fn rgb_to_ycc(samples: &mut [u16], precision: u8) {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if crate::simd_available() {
         // SAFETY: the CPU supports the target feature of this loop.
-        return unsafe { rgb_to_ycc_avx2(samples, precision) };
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            rgb_to_ycc_avx2(samples, precision);
+        }
+        #[cfg(target_arch = "aarch64")]
+        neon::rgb_to_ycc_neon(samples, precision);
+        return;
     }
     convert_rgb(samples, precision);
 }
 
 pub(crate) fn rgb8_to_ycc(input: &[u8]) -> Vec<u16> {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if crate::simd_available() {
         // SAFETY: The detected feature guards the vector conversion.
-        return unsafe { rgb8_to_ycc_avx2(input) };
+        #[cfg(target_arch = "x86_64")]
+        {
+            return unsafe { rgb8_to_ycc_avx2(input) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            return neon::rgb8_to_ycc_neon(input);
+        }
     }
     let mut samples: Vec<_> = input.iter().copied().map(u16::from).collect();
     convert_rgb(&mut samples, 8);
     samples
 }
 
-#[cfg(target_arch = "x86_64")]
+/// The pshufb index tables shared with the NEON port: `tbl` zeroes out-of-range
+/// indexes exactly like `pshufb` zeroes the 0x80 entries.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 type ShuffleMasks = [[[u8; 16]; 3]; 3];
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const fn rgb_shuffle_masks() -> (ShuffleMasks, ShuffleMasks) {
     let mut unpack = [[[0x80; 16]; 3]; 3];
     let mut pack = [[[0x80; 16]; 3]; 3];
@@ -252,10 +274,15 @@ pub(crate) fn ybr422_to_rgb<T: DecodedSample + Into<u16>>(
 ) {
     let max = (1 << precision) - 1;
     let center = 1 << (precision - 1);
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if crate::simd_available() {
         // SAFETY: The detected feature enables the eight-pixel row kernel.
-        unsafe { ybr422_to_rgb_avx2(samples, width, center, max) };
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            ybr422_to_rgb_avx2(samples, width, center, max);
+        }
+        #[cfg(target_arch = "aarch64")]
+        neon::ybr422_to_rgb_neon(samples, width, center, max);
         return;
     }
     for row in samples.chunks_exact_mut(width * 3) {

@@ -23,6 +23,26 @@ mod sequential;
 /// error instead of an allocation failure.
 pub(crate) const MAX_DECODED_SAMPLES: u64 = 1 << 28;
 
+/// True when this CPU can run the crate's hand-written vector kernels.
+///
+/// AArch64 always has Advanced SIMD (NEON) in its baseline, so the NEON kernels
+/// need no runtime detection; x86-64 still probes for AVX2. Every kernel is
+/// bit-exact against its scalar twin, so the choice never changes output.
+pub(crate) fn simd_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        true
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
 macro_rules! sequential_jpeg_codec {
     ($type:ident, $name:literal, $syntax:ident, $baseline:expr) => {
         #[derive(Debug, Default, Clone, Copy)]
