@@ -25,8 +25,10 @@ const LOSSLESS: &[&str] = &[
 ];
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("radicom-codecs-tool-{}-{name}", std::process::id()));
+    // Cargo creates this directory for the test target inside `target/`, so the
+    // tests never depend on the machine's temporary directory being writable
+    // (sandboxes and locked-down Windows profiles reject writes there).
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
     dir
