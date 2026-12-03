@@ -10,22 +10,39 @@ const DELTA: f64 = 0.443_506_852;
 const K: f64 = 1.230_174_105;
 const INV_K: f64 = 1.0 / K;
 
-pub(crate) fn avx2_available() -> bool {
+#[cfg(target_arch = "aarch64")]
+#[path = "wavelet_neon.rs"]
+mod neon;
+
+/// True when this CPU can run the crate's hand-written vector kernels.
+///
+/// AArch64 always has Advanced SIMD (NEON) in its baseline, so the NEON kernels
+/// need no runtime detection; x86/x86-64 still probe for AVX2.
+pub(crate) fn simd_available() -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         std::arch::is_x86_feature_detected!("avx2")
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        true
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
         false
     }
 }
 
-pub(crate) fn jpeg2000_avx2_enabled() -> bool {
+/// Process-wide SIMD kill switch, shared by every JPEG 2000 kernel.
+///
+/// `RADICOM_J2K_SIMD=0` (or the pre-NEON name `RADICOM_J2K_AVX2=0`) forces the
+/// scalar paths, which is how both vector backends are A/B benchmarked and how
+/// the scalar paths stay exercised on architectures with a vector backend.
+pub(crate) fn jpeg2000_simd_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        avx2_available()
-            && std::env::var_os("RADICOM_J2K_AVX2").as_deref() != Some(std::ffi::OsStr::new("0"))
+        let disabled = |name| std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("0"));
+        simd_available() && !disabled("RADICOM_J2K_SIMD") && !disabled("RADICOM_J2K_AVX2")
     })
 }
 
@@ -36,9 +53,9 @@ pub(crate) fn forward_53(
     levels: u8,
     x0: i32,
     y0: i32,
-    avx2: bool,
+    simd: bool,
 ) -> Result<(), String> {
-    forward_53_levels::<false>(data, width, height, levels, (x0, y0), avx2)
+    forward_53_levels::<false>(data, width, height, levels, (x0, y0), simd)
 }
 
 pub(crate) fn forward_53_openjph(
@@ -46,9 +63,9 @@ pub(crate) fn forward_53_openjph(
     width: usize,
     height: usize,
     levels: u8,
-    avx2: bool,
+    simd: bool,
 ) -> Result<(), String> {
-    forward_53_levels::<true>(data, width, height, levels, (0, 0), avx2)
+    forward_53_levels::<true>(data, width, height, levels, (0, 0), simd)
 }
 
 fn forward_53_levels<const FUSE_ROWS: bool>(
@@ -57,7 +74,7 @@ fn forward_53_levels<const FUSE_ROWS: bool>(
     height: usize,
     levels: u8,
     (x0, y0): (i32, i32),
-    avx2: bool,
+    simd: bool,
 ) -> Result<(), String> {
     if width == 0 || height == 0 || data.len() != width * height {
         return Err("invalid reversible wavelet plane".into());
@@ -79,7 +96,7 @@ fn forward_53_levels<const FUSE_ROWS: bool>(
             width,
             (current_x0 & 1 == 0, current_y0 & 1 == 0),
             (&mut columns, &mut row),
-            avx2,
+            simd,
         );
         current_width = split_length(current_width, current_x0 & 1 == 0);
         current_height = split_length(current_height, current_y0 & 1 == 0);
@@ -96,7 +113,7 @@ pub(crate) fn inverse_53(
     levels: u8,
     x0: i32,
     y0: i32,
-    avx2: bool,
+    simd: bool,
 ) -> Result<(), String> {
     if width == 0 || height == 0 || data.len() != width * height {
         return Err("invalid reversible wavelet plane".into());
@@ -126,7 +143,7 @@ pub(crate) fn inverse_53(
             width,
             (xs[level] & 1 == 0, ys[level] & 1 == 0),
             (&mut columns, &mut row),
-            avx2,
+            simd,
         );
     }
     Ok(())
@@ -139,9 +156,9 @@ pub(crate) fn forward_97_f32(
     width: usize,
     height: usize,
     levels: u8,
-    avx2: bool,
+    simd: bool,
 ) -> Result<(), String> {
-    forward_97_levels::<false>(data, width, height, levels, avx2)
+    forward_97_levels::<false>(data, width, height, levels, simd)
 }
 
 pub(crate) fn forward_97_openjph(
@@ -149,9 +166,9 @@ pub(crate) fn forward_97_openjph(
     width: usize,
     height: usize,
     levels: u8,
-    avx2: bool,
+    simd: bool,
 ) -> Result<(), String> {
-    forward_97_levels::<true>(data, width, height, levels, avx2)
+    forward_97_levels::<true>(data, width, height, levels, simd)
 }
 
 fn forward_97_levels<const STREAM_ROWS: bool>(
@@ -159,12 +176,12 @@ fn forward_97_levels<const STREAM_ROWS: bool>(
     width: usize,
     height: usize,
     levels: u8,
-    avx2: bool,
+    simd: bool,
 ) -> Result<(), String> {
     if width == 0 || height == 0 || width * height != data.len() {
         return Err("invalid irreversible wavelet plane".into());
     }
-    let avx2 = avx2 && avx2_available();
+    let simd = simd && simd_available();
     let mut w = width;
     let mut h = height;
     let mut columns = Vec::new();
@@ -174,14 +191,14 @@ fn forward_97_levels<const STREAM_ROWS: bool>(
             break;
         }
         if h > 1 && STREAM_ROWS {
-            if forward_97_vertical_rows(data, w, h, width, avx2, &mut columns) {
+            if forward_97_vertical_rows(data, w, h, width, simd, &mut columns) {
                 w = w.div_ceil(2);
                 h = h.div_ceil(2);
                 continue;
             }
         } else if h > 1 {
             for (parity, coeff) in [(1, ALPHA), (0, BETA), (1, GAMMA), (0, DELTA)] {
-                lift_97_columns(data, w, h, width, parity, coeff as f32, avx2);
+                lift_97_columns(data, w, h, width, parity, coeff as f32, simd);
             }
             for (y, line) in data.chunks_exact_mut(width).take(h).enumerate() {
                 let scale = if y & 1 == 0 { INV_K as f32 } else { K as f32 };
@@ -208,8 +225,8 @@ fn forward_97_levels<const STREAM_ROWS: bool>(
                     low[sn - 1] = *last;
                 }
                 for (high_step, low_step) in [(ALPHA, BETA), (GAMMA, DELTA)] {
-                    lift_97_high(high, low, high_step as f32, avx2);
-                    lift_97_low(low, high, low_step as f32, avx2);
+                    lift_97_high(high, low, high_step as f32, simd);
+                    lift_97_low(low, high, low_step as f32, simd);
                 }
                 for sample in low {
                     *sample *= INV_K as f32;
@@ -471,7 +488,7 @@ fn forward_97_lift_row(
     stride: usize,
     y: usize,
     coefficient: f32,
-    avx2: bool,
+    simd: bool,
 ) {
     let (before, rest) = data.split_at_mut(y * stride);
     let (current, after) = rest.split_at_mut(stride);
@@ -485,7 +502,7 @@ fn forward_97_lift_row(
     } else {
         &after[..width]
     };
-    lift_97_band(&mut current[..width], above, below, coefficient, avx2);
+    lift_97_band(&mut current[..width], above, below, coefficient, simd);
 }
 
 fn forward_97_vertical_rows(
@@ -493,13 +510,22 @@ fn forward_97_vertical_rows(
     width: usize,
     height: usize,
     stride: usize,
-    avx2: bool,
+    simd: bool,
     scratch: &mut Vec<f32>,
 ) -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if width >= 128 && height >= 8 && avx2 {
+    if width >= 128 && height >= 8 && simd {
         // SAFETY: The caller detected AVX2, and the plane fits height * stride.
         if unsafe { forward_97_uniform_rows(data, width, height, stride, scratch) } {
+            return true;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if width >= 64 && height >= 8 && simd {
+        // SAFETY: The caller detected the vector backend, and the plane fits
+        // height * stride. NEON has half the AVX2 lane count, so it pays off
+        // from 64 columns.
+        if unsafe { neon::forward_97_uniform_rows(data, width, height, stride, scratch) } {
             return true;
         }
     }
@@ -511,12 +537,12 @@ fn forward_97_vertical_rows(
             if y >= height {
                 continue;
             }
-            forward_97_lift_row(data, width, height, stride, y, coefficient as f32, avx2);
+            forward_97_lift_row(data, width, height, stride, y, coefficient as f32, simd);
         }
     }
     let source_row = |destination| forward_97_source_row(destination, height.div_ceil(2));
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if width >= 32 && avx2 {
+    if width >= 32 && simd {
         permute_transform_rows(
             data,
             width,
@@ -527,6 +553,23 @@ fn forward_97_vertical_rows(
             |dst, src, scale| {
                 // SAFETY: The caller detects AVX2; src and dst each have width >= 32.
                 unsafe { forward_97_fused_row(src, dst, scale) };
+            },
+        );
+        return true;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if width >= 16 && simd {
+        permute_transform_rows(
+            data,
+            width,
+            height,
+            stride,
+            scratch,
+            source_row,
+            |dst, src, scale| {
+                // SAFETY: The caller detects the vector backend; src and dst
+                // each have width >= 16 samples.
+                unsafe { neon::forward_97_fused_row(src, dst, scale) };
             },
         );
         return true;
@@ -608,19 +651,19 @@ fn permute_transform_rows<T: Copy + Default, Metadata>(
 }
 
 #[inline]
-fn lift_97_high(high: &mut [f32], low: &[f32], coefficient: f32, avx2: bool) {
+fn lift_97_high(high: &mut [f32], low: &[f32], coefficient: f32, simd: bool) {
     let count = high.len().min(low.len() - 1);
-    lift_97_band(&mut high[..count], low, &low[1..], coefficient, avx2);
+    lift_97_band(&mut high[..count], low, &low[1..], coefficient, simd);
     if count != high.len() {
         high[count] += (low[count] + low[count]) * coefficient;
     }
 }
 
 #[inline]
-fn lift_97_low(low: &mut [f32], high: &[f32], coefficient: f32, avx2: bool) {
+fn lift_97_low(low: &mut [f32], high: &[f32], coefficient: f32, simd: bool) {
     low[0] += (high[0] + high[0]) * coefficient;
     let end = high.len();
-    lift_97_band(&mut low[1..end], high, &high[1..], coefficient, avx2);
+    lift_97_band(&mut low[1..end], high, &high[1..], coefficient, simd);
     if end != low.len() {
         low[end] += (high[end - 1] + high[end - 1]) * coefficient;
     }
@@ -661,7 +704,7 @@ fn inverse_97(data: &mut [f64], width: usize, height: usize, levels: u8) -> Resu
         levels,
         [K, INV_K],
         [-DELTA, -GAMMA, -BETA, -ALPHA],
-        avx2_available(),
+        simd_available(),
     )
 }
 
@@ -674,7 +717,7 @@ pub(crate) fn inverse_97_openjph(
     if width == 0 || height == 0 || width.checked_mul(height) != Some(data.len()) {
         return Err("invalid irreversible wavelet plane".into());
     }
-    let avx2 = avx2_available();
+    let simd = simd_available();
     let gains = [K as f32, INV_K as f32];
     let steps = [-DELTA as f32, -GAMMA as f32, -BETA as f32, -ALPHA as f32];
     let mut sizes = Vec::new();
@@ -693,9 +736,15 @@ pub(crate) fn inverse_97_openjph(
             for row in data.chunks_exact_mut(width).take(h) {
                 let row = &mut row[..w];
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                if avx2 && w >= 8 {
+                if simd && w >= 8 {
                     // SAFETY: AVX2 is available and scratch holds one full row.
                     unsafe { inverse_97_line_avx2(row, &mut scratch, gains, steps) };
+                    continue;
+                }
+                #[cfg(target_arch = "aarch64")]
+                if simd && w >= 4 {
+                    // SAFETY: The vector backend is available and scratch holds one full row.
+                    unsafe { neon::inverse_97_line(row, &mut scratch, gains, steps) };
                     continue;
                 }
                 inverse_97_subbands(row, &mut scratch, gains, steps, lift_97_row_fallback);
@@ -722,7 +771,7 @@ pub(crate) fn inverse_97_openjph(
                         &before[before.len() - width..][..w]
                     };
                     let below = if y + 1 == h { above } else { &after[..w] };
-                    lift_97_band(&mut current[..w], above, below, coefficient, avx2);
+                    lift_97_band(&mut current[..w], above, below, coefficient, simd);
                 }
             }
         }
@@ -760,7 +809,7 @@ impl HtWaveletLayout {
             width,
             height,
             levels,
-            interleaved: levels <= 16 && width >= 32 && height >= 2 && avx2_available(),
+            interleaved: levels <= 16 && width >= 32 && height >= 2 && simd_available(),
         }
     }
 
@@ -789,7 +838,7 @@ impl HtWaveletLayout {
     // Keep the low and high rows interleaved so analysis and cleanup can
     // address the same subbands without permuting the coefficient plane.
     pub(crate) fn forward_53(&self, data: &mut [i32]) -> Result<(), String> {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
         if self.interleaved {
             if self.width.checked_mul(self.height) != Some(data.len()) {
                 return Err("invalid reversible wavelet plane".into());
@@ -806,41 +855,66 @@ impl HtWaveletLayout {
                     break;
                 }
                 let stride = scale.min(self.height) * self.width;
-                // SAFETY: Interleaved layout requires AVX2. The validated plane
-                // contains each active row, and scratch spans its width.
+                // SAFETY: The interleaved layout requires the vector backend. The
+                // validated plane contains each active row, and scratch spans its width.
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 unsafe {
                     forward_53_interleaved(data, width, height, stride, &mut scratch[..width])
+                };
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    neon::forward_53_interleaved(data, width, height, stride, &mut scratch[..width])
                 };
             }
             return Ok(());
         }
-        forward_53_openjph(data, self.width, self.height, self.levels, avx2_available())
+        forward_53_openjph(data, self.width, self.height, self.levels, simd_available())
     }
 
     /// Reconstructs the reversible plane, optionally leaving the full-size
     /// level for the RGB writer to consume as soon as each pair is ready.
     pub(crate) fn inverse_53(&self, data: &mut [i32], defer_last: bool) -> Result<(), String> {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
         if self.interleaved {
             return self.synthesize::<_, 2>(
                 data,
                 u8::from(defer_last),
                 |row, scratch, _| {
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     if row.len() >= 32 {
                         // SAFETY: Interleaved layout requires AVX2 and scratch spans this row.
                         unsafe { inverse_53_subbands_avx2(row, scratch) };
-                    } else if row.len() > 1 {
+                        return;
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    if row.len() >= 16 {
+                        // SAFETY: The interleaved layout requires the vector backend
+                        // and scratch spans this row.
+                        unsafe { neon::inverse_53_subbands(row, scratch) };
+                        return;
+                    }
+                    if row.len() > 1 {
                         inverse_53_row(row, scratch, true);
                         row.copy_from_slice(scratch);
                     }
                 },
                 |step, row, above, below, edge| {
-                    // SAFETY: Interleaved layout requires AVX2; all rows have equal width.
+                    // SAFETY: The interleaved layout requires the vector backend;
+                    // all rows have equal width.
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     unsafe {
                         if step == 0 {
                             lift_53_row_avx2::<false, true>(row, above, below, edge);
                         } else {
                             lift_53_row_avx2::<true, true>(row, above, below, edge);
+                        }
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        if step == 0 {
+                            neon::lift_53_row::<false, true>(row, above, below, edge);
+                        } else {
+                            neon::lift_53_row::<true, true>(row, above, below, edge);
                         }
                     }
                 },
@@ -854,12 +928,12 @@ impl HtWaveletLayout {
             self.levels,
             0,
             0,
-            avx2_available(),
+            simd_available(),
         )
     }
 
     pub(crate) fn inverse_97(&self, data: &mut [f32]) -> Result<(), String> {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
         if self.interleaved {
             let gains = [K as f32, INV_K as f32];
             let steps = [-DELTA as f32, -GAMMA as f32, -BETA as f32, -ALPHA as f32];
@@ -871,9 +945,10 @@ impl HtWaveletLayout {
                         ([sample], Some(band)) => *sample *= gains[band],
                         ([_], None) => {}
                         (row, band) => {
-                            // SAFETY: The interleaved layout requires AVX2 and
-                            // scratch spans the row. Apply vertical scaling
-                            // while writing out the horizontal samples.
+                            // SAFETY: The interleaved layout requires the vector
+                            // backend and scratch spans the row. Apply vertical
+                            // scaling while writing out the horizontal samples.
+                            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                             unsafe {
                                 if let Some(band) = band {
                                     inverse_97_line_finish_avx2(row, scratch, gains, steps, |v| {
@@ -881,6 +956,16 @@ impl HtWaveletLayout {
                                     });
                                 } else {
                                     inverse_97_line_avx2(row, scratch, gains, steps);
+                                }
+                            }
+                            #[cfg(target_arch = "aarch64")]
+                            unsafe {
+                                if let Some(band) = band {
+                                    neon::inverse_97_line_finish(row, scratch, gains, steps, |v| {
+                                        v * gains[band]
+                                    });
+                                } else {
+                                    neon::inverse_97_line(row, scratch, gains, steps);
                                 }
                             }
                         }
@@ -892,7 +977,7 @@ impl HtWaveletLayout {
         inverse_97_openjph(data, self.width, self.height, self.levels)
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     fn synthesize<T: Copy + Default, const STAGES: usize>(
         &self,
         data: &mut [T],
@@ -967,7 +1052,7 @@ pub(crate) fn inverse_97_openjpeg(
         levels,
         [K as f32, 1.625_732_4],
         [-DELTA as f32, -GAMMA as f32, -BETA as f32, -ALPHA as f32],
-        jpeg2000_avx2_enabled(),
+        jpeg2000_simd_enabled(),
     )
 }
 
@@ -978,7 +1063,7 @@ fn inverse_97_with_gains<T>(
     levels: u8,
     gains: [T; 2],
     steps: [T; 4],
-    avx2: bool,
+    simd: bool,
 ) -> Result<(), String>
 where
     T: 'static
@@ -1011,7 +1096,7 @@ where
             width,
             (&mut columns, &mut row),
             (gains, steps),
-            avx2,
+            simd,
         );
     }
     Ok(())
@@ -1109,14 +1194,20 @@ fn forward_53_2d<const FUSE_ROWS: bool>(
     stride: usize,
     (even_row, even_column): (bool, bool),
     (columns, row): (&mut Vec<i32>, &mut Vec<i32>),
-    avx2: bool,
+    simd: bool,
 ) {
-    if height > 1 && even_column && width >= 128 {
-        lift_53_columns::<true, false>(data, width, height, stride, 1, avx2);
-        lift_53_columns::<false, false>(data, width, height, stride, 0, avx2);
+    // NEON has half the AVX2 lane count, so the fused path pays off earlier.
+    let fused_width = if cfg!(target_arch = "aarch64") {
+        64
+    } else {
+        128
+    };
+    if height > 1 && even_column && width >= fused_width {
+        lift_53_columns::<true, false>(data, width, height, stride, 1, simd);
+        lift_53_columns::<false, false>(data, width, height, stride, 0, simd);
         let low = height.div_ceil(2);
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if FUSE_ROWS && even_row && avx2 && avx2_available() {
+        if FUSE_ROWS && even_row && simd && simd_available() {
             permute_transform_rows(
                 data,
                 width,
@@ -1127,6 +1218,23 @@ fn forward_53_2d<const FUSE_ROWS: bool>(
                 |dst, src, _| {
                     // SAFETY: The caller checks AVX2; width >= 128 and both rows have width samples.
                     unsafe { forward_53_fused_row(src, dst) };
+                },
+            );
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if FUSE_ROWS && even_row && simd && simd_available() {
+            permute_transform_rows(
+                data,
+                width,
+                height,
+                stride,
+                columns,
+                |y| (if y < low { 2 * y } else { 2 * (y - low) + 1 }, 1),
+                |dst, src, _| {
+                    // SAFETY: The vector backend is available; width >= 64 and
+                    // both rows have width samples.
+                    unsafe { neon::forward_53_fused_row(src, dst) };
                 },
             );
             return;
@@ -1149,8 +1257,8 @@ fn forward_53_2d<const FUSE_ROWS: bool>(
             {
                 destination.copy_from_slice(&source[x..x + count]);
             }
-            lift_53_columns::<true, false>(group, count, height, count, high_parity, avx2);
-            lift_53_columns::<false, false>(group, count, height, count, low_parity, avx2);
+            lift_53_columns::<true, false>(group, count, height, count, high_parity, simd);
+            lift_53_columns::<false, false>(group, count, height, count, low_parity, simd);
             let band_order = (low_parity..height)
                 .step_by(2)
                 .chain((high_parity..height).step_by(2));
@@ -1176,18 +1284,26 @@ fn lift_53_columns<const PREDICT: bool, const INVERSE: bool>(
     height: usize,
     stride: usize,
     parity: usize,
-    avx2: bool,
+    simd: bool,
 ) {
-    let avx2 = avx2 && avx2_available();
+    let simd = simd && simd_available();
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if width >= 8 && avx2 {
+    if width >= 8 && simd {
         for_each_lifting_row(data, width, height, stride, parity, |curr, a, b, edge| {
             // SAFETY: AVX2 was detected above.
             unsafe { lift_53_row_avx2::<PREDICT, INVERSE>(curr, a, b, edge) };
         });
         return;
     }
-    let _ = avx2;
+    #[cfg(target_arch = "aarch64")]
+    if width >= 4 && simd {
+        for_each_lifting_row(data, width, height, stride, parity, |curr, a, b, edge| {
+            // SAFETY: The vector backend is part of the AArch64 baseline.
+            unsafe { neon::lift_53_row::<PREDICT, INVERSE>(curr, a, b, edge) };
+        });
+        return;
+    }
+    let _ = simd;
     for_each_lifting_row(
         data,
         width,
@@ -1251,18 +1367,23 @@ fn inverse_53_2d(
     stride: usize,
     (even_row, even_column): (bool, bool),
     (columns, row): (&mut Vec<i32>, &mut Vec<i32>),
-    avx2: bool,
+    simd: bool,
 ) {
     if width > 1 {
         row.resize(width, 0);
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let use_avx2 = even_row && width >= 32 && avx2 && avx2_available();
         for line in data.chunks_exact_mut(stride).take(height) {
             let line = &mut line[..width];
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            if use_avx2 {
+            if even_row && width >= 32 && simd && simd_available() {
                 // SAFETY: Dispatch checked AVX2 and an even-origin line with both subbands.
                 unsafe { inverse_53_subbands_avx2(line, row) };
+                continue;
+            }
+            #[cfg(target_arch = "aarch64")]
+            if even_row && width >= 16 && simd && simd_available() {
+                // SAFETY: Dispatch checked the vector backend and an even-origin
+                // line with both subbands.
+                unsafe { neon::inverse_53_subbands(line, row) };
                 continue;
             }
             inverse_53_row(line, row, even_row);
@@ -1281,8 +1402,8 @@ fn inverse_53_2d(
                 dst.copy_from_slice(src)
             });
         }
-        lift_53_columns::<false, true>(data, width, height, stride, low, avx2);
-        lift_53_columns::<true, true>(data, width, height, stride, 1 - low, avx2);
+        lift_53_columns::<false, true>(data, width, height, stride, low, simd);
+        lift_53_columns::<true, true>(data, width, height, stride, 1 - low, simd);
     }
 }
 
@@ -1481,11 +1602,25 @@ pub(crate) unsafe fn inverse_53_horizontal_to(line: &[i32], output: &mut [i32]) 
     unsafe { inverse_53_horizontal::<false>(line, output, &mut []) };
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn inverse_53_horizontal_to(line: &[i32], output: &mut [i32]) {
+    // SAFETY: The caller selected the vector backend, and the output has the
+    // same length as the input.
+    unsafe { neon::inverse_53_horizontal::<false>(line, output, &mut []) };
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn inverse_53_horizontal_to_i16(line: &[i32], output: &mut [i16]) -> bool {
     // SAFETY: The caller requires AVX2, and the output has the same length as the input.
     unsafe { inverse_53_horizontal::<true>(line, &mut [], output) }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn inverse_53_horizontal_to_i16(line: &[i32], output: &mut [i16]) -> bool {
+    // SAFETY: The caller selected the vector backend, and the output has the
+    // same length as the input.
+    unsafe { neon::inverse_53_horizontal::<true>(line, &mut [], output) }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1707,7 +1842,7 @@ fn inverse_97_2d<T>(
     stride: usize,
     (columns, row): (&mut Vec<T>, &mut Vec<T>),
     ([low_gain, high_gain], steps): ([T; 2], [T; 4]),
-    avx2: bool,
+    simd: bool,
 ) where
     T: 'static
         + Copy
@@ -1719,16 +1854,22 @@ fn inverse_97_2d<T>(
 {
     if width > 1 {
         row.resize(width, T::default());
-        let avx2 = avx2 && avx2_available();
+        let simd = simd && simd_available();
         for line in data.chunks_exact_mut(stride).take(height) {
             let line = &mut line[..width];
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            if avx2 && line.len() >= 32 / std::mem::size_of::<T>() {
+            if simd && line.len() >= 32 / std::mem::size_of::<T>() {
                 // SAFETY: Runtime dispatch checked AVX2.
                 unsafe { inverse_97_line_avx2(line, row, [low_gain, high_gain], steps) };
                 continue;
             }
-            let _ = avx2;
+            #[cfg(target_arch = "aarch64")]
+            if simd && line.len() >= 16 / std::mem::size_of::<T>() {
+                // SAFETY: The vector backend is part of the AArch64 baseline.
+                unsafe { neon::inverse_97_line(line, row, [low_gain, high_gain], steps) };
+                continue;
+            }
+            let _ = simd;
             inverse_97_subbands(
                 line,
                 row,
@@ -1764,7 +1905,7 @@ fn inverse_97_2d<T>(
                         columns_in_group,
                         step & 1,
                         coeff,
-                        avx2,
+                        simd,
                     );
                 }
                 for (source, row) in group
@@ -1784,7 +1925,7 @@ fn inverse_97_2d<T>(
             }
         });
         for (step, coeff) in steps.into_iter().enumerate() {
-            lift_97_columns(data, width, height, stride, step & 1, coeff, avx2);
+            lift_97_columns(data, width, height, stride, step & 1, coeff, simd);
         }
     }
 }
@@ -1886,17 +2027,23 @@ unsafe fn inverse_97_line_finish_avx2(
 }
 
 #[inline]
-fn lift_97_band<T>(current: &mut [T], a: &[T], b: &[T], coefficient: T, avx2: bool)
+fn lift_97_band<T>(current: &mut [T], a: &[T], b: &[T], coefficient: T, simd: bool)
 where
     T: 'static + Copy + std::ops::Add<Output = T> + std::ops::Mul<Output = T> + std::ops::AddAssign,
 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if avx2 && current.len() >= 32 / std::mem::size_of::<T>() {
+    if simd && current.len() >= 32 / std::mem::size_of::<T>() {
         // SAFETY: The transform checked runtime AVX2 support.
         unsafe { lift_97_row_avx2(current, a, b, coefficient) };
         return;
     }
-    let _ = avx2;
+    #[cfg(target_arch = "aarch64")]
+    if simd && current.len() >= 16 / std::mem::size_of::<T>() {
+        // SAFETY: The vector backend is part of the AArch64 baseline.
+        unsafe { neon::lift_97_row(current, a, b, coefficient) };
+        return;
+    }
+    let _ = simd;
     lift_97_row_fallback(current, a, b, coefficient);
 }
 
@@ -1907,20 +2054,28 @@ fn lift_97_columns<T>(
     stride: usize,
     parity: usize,
     coefficient: T,
-    avx2: bool,
+    simd: bool,
 ) where
     T: 'static + Copy + std::ops::Add<Output = T> + std::ops::Mul<Output = T> + std::ops::AddAssign,
 {
-    let avx2 = avx2 && avx2_available();
+    let simd = simd && simd_available();
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if width >= 32 / std::mem::size_of::<T>() && avx2 {
+    if width >= 32 / std::mem::size_of::<T>() && simd {
         for_each_lifting_row(data, width, height, stride, parity, |curr, a, b, _| {
             // SAFETY: AVX2 was detected above.
             unsafe { lift_97_row_avx2(curr, a, b, coefficient) };
         });
         return;
     }
-    let _ = avx2;
+    #[cfg(target_arch = "aarch64")]
+    if width >= 16 / std::mem::size_of::<T>() && simd {
+        for_each_lifting_row(data, width, height, stride, parity, |curr, a, b, _| {
+            // SAFETY: The vector backend is part of the AArch64 baseline.
+            unsafe { neon::lift_97_row(curr, a, b, coefficient) };
+        });
+        return;
+    }
+    let _ = simd;
     for_each_lifting_row(
         data,
         width,
@@ -1952,6 +2107,13 @@ where
             let b = std::slice::from_raw_parts(b.as_ptr().cast::<f32>(), b.len());
             lift_97_f32_row_sse2(current, a, b, coefficient);
         }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if current.len() >= 4 {
+        // SAFETY: The vector backend is part of the AArch64 baseline; the
+        // kernel vectorizes f32 and delegates every other T to the scalar row.
+        unsafe { neon::lift_97_row(current, a, b, coefficient) };
         return;
     }
     lift_97_row(current, a, b, coefficient);
@@ -2123,17 +2285,17 @@ mod tests {
                 let source: Vec<_> = (0..width * height)
                     .map(|i| (((i * 757 + 41) % 997) as f32 - 498.0) / 255.0)
                     .collect();
-                for avx2 in [false, true] {
+                for simd in [false, true] {
                     let mut expected = source.clone();
                     let mut actual = source.clone();
-                    forward_97_f32(&mut expected, width, height, 5, avx2).unwrap();
-                    forward_97_openjph(&mut actual, width, height, 5, avx2).unwrap();
+                    forward_97_f32(&mut expected, width, height, 5, simd).unwrap();
+                    forward_97_openjph(&mut actual, width, height, 5, simd).unwrap();
                     assert!(
                         actual
                             .iter()
                             .zip(&expected)
                             .all(|(a, b)| a.to_bits() == b.to_bits()),
-                        "{width}x{height} AVX2={avx2}"
+                        "{width}x{height} simd={simd}"
                     );
                 }
             }
@@ -2156,10 +2318,10 @@ mod tests {
                 .map(|&value| value * INV_K as f32)
                 .chain(lifted[1..].iter().step_by(2).map(|&value| value * K as f32))
                 .collect();
-            for avx2 in [false, avx2_available()] {
+            for simd in [false, simd_available()] {
                 let mut actual = input.clone();
-                forward_97_f32(&mut actual, width, 1, 1, avx2).unwrap();
-                assert_eq!(actual, expected, "width={width}, avx2={avx2}");
+                forward_97_f32(&mut actual, width, 1, 1, simd).unwrap();
+                assert_eq!(actual, expected, "width={width}, simd={simd}");
             }
         }
     }
@@ -2183,11 +2345,11 @@ mod tests {
             for (step, coefficient) in steps.into_iter().enumerate() {
                 lift_97_line(&mut expected, step & 1, coefficient);
             }
-            for avx2 in [false, avx2_available()] {
+            for simd in [false, simd_available()] {
                 let mut actual = input.clone();
                 let mut scratch = vec![0.0; width];
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                if avx2 {
+                if simd {
                     // SAFETY: Feature detected at the top of the test loop.
                     unsafe { inverse_97_line_avx2(&mut actual, &mut scratch, gains, steps) };
                 } else {
@@ -2199,7 +2361,24 @@ mod tests {
                         lift_97_row_fallback,
                     );
                 }
-                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                #[cfg(target_arch = "aarch64")]
+                if simd {
+                    // SAFETY: NEON is part of the AArch64 baseline.
+                    unsafe { neon::inverse_97_line(&mut actual, &mut scratch, gains, steps) };
+                } else {
+                    inverse_97_subbands(
+                        &mut actual,
+                        &mut scratch,
+                        gains,
+                        steps,
+                        lift_97_row_fallback,
+                    );
+                }
+                #[cfg(not(any(
+                    target_arch = "x86",
+                    target_arch = "x86_64",
+                    target_arch = "aarch64"
+                )))]
                 inverse_97_subbands(
                     &mut actual,
                     &mut scratch,
@@ -2207,7 +2386,7 @@ mod tests {
                     steps,
                     lift_97_row_fallback,
                 );
-                assert_eq!(actual, expected, "width={width}, avx2={avx2}");
+                assert_eq!(actual, expected, "width={width}, simd={simd}");
             }
         }
     }
@@ -2244,7 +2423,7 @@ mod tests {
                 expected[y * stride + x] = sample;
             }
         }
-        for avx2 in [false, avx2_available()] {
+        for simd in [false, simd_available()] {
             let mut actual = input.clone();
             inverse_97_2d(
                 &mut actual,
@@ -2253,16 +2432,16 @@ mod tests {
                 stride,
                 (&mut Vec::new(), &mut row),
                 (gains, steps),
-                avx2,
+                simd,
             );
-            assert_eq!(actual, expected, "avx2={avx2}");
+            assert_eq!(actual, expected, "simd={simd}");
         }
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn inverse_53_avx2_subbands_match_scalar_at_edges_and_vector_tails() {
-        if !avx2_available() {
+        if !simd_available() {
             return;
         }
         for width in 2..=145 {
@@ -2380,8 +2559,8 @@ mod tests {
         ] {
             let source = pattern(w, h);
             let mut plane = source.clone();
-            forward_53(&mut plane, w, h, levels, 0, 0, jpeg2000_avx2_enabled()).unwrap();
-            inverse_53(&mut plane, w, h, levels, 0, 0, jpeg2000_avx2_enabled()).unwrap();
+            forward_53(&mut plane, w, h, levels, 0, 0, jpeg2000_simd_enabled()).unwrap();
+            inverse_53(&mut plane, w, h, levels, 0, 0, jpeg2000_simd_enabled()).unwrap();
             assert_eq!(plane, source, "{w}x{h} levels={levels}");
         }
     }
@@ -2399,7 +2578,7 @@ mod tests {
                     3,
                     x0,
                     y0,
-                    jpeg2000_avx2_enabled(),
+                    jpeg2000_simd_enabled(),
                 )
                 .unwrap();
                 inverse_53(
@@ -2409,7 +2588,7 @@ mod tests {
                     3,
                     x0,
                     y0,
-                    jpeg2000_avx2_enabled(),
+                    jpeg2000_simd_enabled(),
                 )
                 .unwrap();
                 assert_eq!(plane, source, "{width}x{height} origin ({x0}, {y0})");
@@ -2420,7 +2599,7 @@ mod tests {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn uniform_row_analysis_preserves_signed_zeros_and_mixed_neighbors() {
-        if !avx2_available() {
+        if !simd_available() {
             return;
         }
         for (width, height) in [(128, 8), (129, 15), (143, 18), (256, 31)] {
@@ -2453,7 +2632,7 @@ mod tests {
 
     #[test]
     fn ht_fused_analysis_matches_scalar_at_row_and_vector_boundaries() {
-        if !avx2_available() {
+        if !simd_available() {
             return;
         }
         for width in [31, 32, 33, 47, 48, 49, 127, 128, 129, 255, 256, 257] {
@@ -2483,7 +2662,7 @@ mod tests {
             let source = pattern(width, height);
             let mut single: Vec<f32> = source.iter().map(|&value| value as f32).collect();
             let mut reference: Vec<f64> = source.iter().map(|&value| f64::from(value)).collect();
-            forward_97_f32(&mut single, width, height, 3, jpeg2000_avx2_enabled()).unwrap();
+            forward_97_f32(&mut single, width, height, 3, jpeg2000_simd_enabled()).unwrap();
             forward_97(&mut reference, width, height, 3).unwrap();
             for (&single, &double) in single.iter().zip(&reference) {
                 assert!((f64::from(single) - double).abs() < 0.001);
@@ -2531,7 +2710,7 @@ mod tests {
     #[test]
     fn constant_plane_stays_in_the_low_band() {
         let mut plane = vec![7i32; 16 * 16];
-        forward_53(&mut plane, 16, 16, 2, 0, 0, jpeg2000_avx2_enabled()).unwrap();
+        forward_53(&mut plane, 16, 16, 2, 0, 0, jpeg2000_simd_enabled()).unwrap();
         assert_eq!(plane[0], 7);
         // Only the 4x4 LL region holds the DC level; all detail bands are zero.
         assert!(plane[4..8].iter().all(|&v| v == 0));

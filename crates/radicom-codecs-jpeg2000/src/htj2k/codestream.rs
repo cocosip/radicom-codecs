@@ -29,8 +29,11 @@ const ICT_B: f32 = 0.114;
 const ICT_CB: f32 = (0.5f64 / (1.0 - ICT_B as f64)) as f32;
 const ICT_CR: f32 = (0.5f64 / (1.0 - ICT_R as f64)) as f32;
 
+#[cfg(target_arch = "aarch64")]
+#[path = "codestream_neon.rs"]
+mod neon;
 mod reconstruction;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 mod rgb8;
 use reconstruction::{BandSample, Block};
 
@@ -99,10 +102,13 @@ pub(crate) fn encode(
     encode_planes(components, options, planes, &[])
 }
 
-/// Encodes interleaved unsigned RGB8 with MCT. Dispatch must first detect AVX2.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-pub(crate) fn encode_rgb8(
+/// Encodes interleaved unsigned RGB8 with MCT.
+///
+/// # Safety
+///
+/// The caller must have checked `simd_available()`; `rgb8` then selects the
+/// AVX2 or NEON transform backend.
+pub(crate) unsafe fn encode_rgb8(
     bytes: &[u8],
     width: usize,
     height: usize,
@@ -129,7 +135,8 @@ pub(crate) fn encode_rgb8(
         )
     };
     if options.reversible {
-        let (planes, empty) = rgb8::reversible(pixels);
+        // SAFETY: the caller checked that a vector backend is available.
+        let (planes, empty) = unsafe { rgb8::reversible(pixels) };
         let mut components: Vec<_> = planes
             .into_iter()
             .enumerate()
@@ -137,7 +144,8 @@ pub(crate) fn encode_rgb8(
             .collect();
         encode_planes(&mut components, options, Vec::new(), &empty)
     } else {
-        let (planes, empty) = rgb8::irreversible(pixels);
+        // SAFETY: the caller checked that a vector backend is available.
+        let (planes, empty) = unsafe { rgb8::irreversible(pixels) };
         let mut components: Vec<_> = (0..3).map(|index| component(index, Vec::new())).collect();
         encode_planes(&mut components, options, planes.into(), &empty)
     }
@@ -188,7 +196,7 @@ fn encode_planes(
                 component.width as usize,
                 component.height as usize,
                 levels as u8,
-                wavelet::avx2_available(),
+                wavelet::simd_available(),
             )?;
         }
     }
@@ -415,9 +423,31 @@ fn write_tile_part_lengths(out: &mut Vec<u8>, lengths: &[u32]) {
     }
 }
 
+/// True when every scaled magnitude of a code block stays below the first coded
+/// bit-plane, so the block carries no cleanup data at all.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+fn below_coding_plane(
+    plane: &[f32],
+    stride: usize,
+    width: usize,
+    height: usize,
+    delta_inv: f32,
+    missing: u32,
+) -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        // SAFETY: callers enter only after `wavelet::simd_available()`.
+        unsafe { below_coding_plane_avx2(plane, stride, width, height, delta_inv, missing) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon::below_coding_plane(plane, stride, width, height, delta_inv, missing)
+    }
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn below_coding_plane(
+unsafe fn below_coding_plane_avx2(
     plane: &[f32],
     stride: usize,
     width: usize,
@@ -474,22 +504,25 @@ fn encode_block_irreversible(
     if width == 0 || height == 0 {
         return Ok(());
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if width >= 16 && missing <= 30 && wavelet::avx2_available() {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    if width >= 16 && missing <= 30 && wavelet::simd_available() {
         let start = block.y0 as usize * plane_width + block.x0 as usize;
-        // SAFETY: The caller detected AVX2. The code block lies within the plane.
-        if unsafe {
-            below_coding_plane(
-                &plane[start..],
-                plane_width,
-                width,
-                height,
-                delta_inv,
-                missing,
-            )
-        } {
+        // A strictly smaller scaled magnitude rounds below the first coded bit,
+        // so the block emits no cleanup segment. The code block lies within the
+        // plane.
+        if below_coding_plane(
+            &plane[start..],
+            plane_width,
+            width,
+            height,
+            delta_inv,
+            missing,
+        ) {
             return Ok(());
         }
+        // The quantizing cleanup coder is vectorized on every kernel
+        // architecture, and `missing == 30` leaves nothing to quantize, so the
+        // block stays empty there.
         if missing < 30 {
             if let Some(data) = super::cleanup::encode_quantized_plane(
                 encoder,
@@ -504,8 +537,8 @@ fn encode_block_irreversible(
                 block.total_passes = 1;
                 block.zero_bitplanes = missing as u8;
             }
-            return Ok(());
         }
+        return Ok(());
     }
     coefficients.resize(width * height, 0);
     for (y, row) in coefficients.chunks_exact_mut(width).enumerate() {
@@ -549,8 +582,8 @@ fn encode_block(
     }
     let (start, stride) = rows.block(block.x0 as usize, block.y0 as usize);
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if width >= 16 && missing < 30 && wavelet::avx2_available() {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    if width >= 16 && missing < 30 && wavelet::simd_available() {
         if plane[start..]
             .chunks(stride)
             .take(height)
@@ -696,6 +729,10 @@ pub(crate) fn decode_planes(
     let (code_block_width, code_block_height) = header.cod.style.code_block_size()?;
     // A single implicit precinct supplies all three detail bands together.
     // Keep the low-pass plane compact when the full plane exceeds the cache.
+    // The direct-stripe reconstruction is still x86-only: it needs
+    // `reconstruction::Stripes` and the frame stripe writers, so AArch64 keeps
+    // the whole plane and lets the caller pack from `components`.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let striped_rgb = reversible
         && header.siz.comps.len() == 3
         && header
@@ -706,6 +743,7 @@ pub(crate) fn decode_planes(
         && destination
             .as_ref()
             .is_some_and(|(layout, _)| layout.components == 3);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let striped = destination.is_some()
         && ((header.siz.comps.len() == 1 && header.cod.mct == 0) || striped_rgb)
         && (1..=16).contains(&levels)
@@ -713,7 +751,13 @@ pub(crate) fn decode_planes(
         && height <= 32768
         && height > 2 * u64::from(code_block_height)
         && area >= 256 * 1024
-        && wavelet::avx2_available();
+        && wavelet::simd_available();
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let striped = {
+        // `area` has already bounded the total sample count above.
+        let _ = (destination, area);
+        false
+    };
     let (plane_width, plane_height, plane_levels) = if striped {
         (width.div_ceil(2), height.div_ceil(2), levels - 1)
     } else {
@@ -1339,10 +1383,10 @@ mod tests {
         assert!(mean < 2.0, "mean absolute error {mean}");
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn unquantized_block_rejection_preserves_ties_and_nonfinite_values() {
-        if !wavelet::avx2_available() {
+        if !wavelet::simd_available() {
             return;
         }
         let (width, height, stride) = (17, 2, 23);
@@ -1363,10 +1407,8 @@ mod tests {
                             row[..width].fill(-0.0);
                         }
                         plane[stride + x] = sign * value * 0.5;
-                        // SAFETY: AVX2 is detected and plane contains two complete rows.
-                        let rejected = unsafe {
-                            below_coding_plane(&plane, stride, width, height, 2.0, missing)
-                        };
+                        let rejected =
+                            below_coding_plane(&plane, stride, width, height, 2.0, missing);
                         assert_eq!(rejected, skipped, "value {value}, x {x}, missing {missing}");
                         if rejected {
                             let mut quantized = vec![0; width];

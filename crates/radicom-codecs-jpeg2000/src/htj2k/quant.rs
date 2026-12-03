@@ -1,5 +1,9 @@
 //! OpenJPH-compatible irreversible HTJ2K quantization helpers.
 
+#[cfg(target_arch = "aarch64")]
+#[path = "quant_neon.rs"]
+pub(super) mod neon;
+
 const GAIN97_L: [f32; 34] = [
     1.0000e+00, 1.4021e+00, 2.0304e+00, 2.9012e+00, 4.1153e+00, 5.8245e+00, 8.2388e+00, 1.1652e+01,
     1.6479e+01, 2.3304e+01, 3.2957e+01, 4.6609e+01, 6.5915e+01, 9.3217e+01, 1.3183e+02, 1.8643e+02,
@@ -208,9 +212,14 @@ pub(crate) fn scale_and_round<const SIGN_MAGNITUDE: bool>(
 ) {
     assert_eq!(coefficients.len(), out.len());
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if coefficients.len() >= 8 && crate::wavelet::avx2_available() {
+    if coefficients.len() >= 8 && crate::wavelet::simd_available() {
         // SAFETY: runtime detection confirmed AVX2 support, and lengths match.
         unsafe { quantize_row_avx2::<SIGN_MAGNITUDE>(coefficients, out, delta_inv) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if coefficients.len() >= 4 && crate::wavelet::simd_available() {
+        neon::quantize_row::<SIGN_MAGNITUDE>(coefficients, out, delta_inv);
         return;
     }
     quantize_row::<SIGN_MAGNITUDE>(coefficients, out, delta_inv);
@@ -412,6 +421,114 @@ mod tests {
         // SAFETY: AVX2 was detected above.
         unsafe { quantize_row_avx2::<false>(&coefficients, &mut vector, 4.0) };
         assert_eq!(vector, scalar);
+    }
+
+    /// Magnitudes whose scaling exercises every rounding and saturation edge:
+    /// exact ties, the two ends of the `i32` range, signed zero, the smallest
+    /// normal value, NaN and the infinities.
+    #[cfg(target_arch = "aarch64")]
+    const EDGE_MAGNITUDES: [f32; 22] = [
+        0.5,
+        -0.5,
+        1.5,
+        -1.5,
+        2.5,
+        -2.5,
+        1.625,
+        -1.625,
+        0.875,
+        -0.875,
+        536_870_912.0,
+        -536_870_912.0,
+        2_147_483_520.0,
+        -2_147_483_648.0,
+        2_147_483_648.0,
+        1.0e30,
+        -1.0e30,
+        -0.0,
+        0.0,
+        f32::MIN_POSITIVE,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+
+    #[cfg(target_arch = "aarch64")]
+    fn edges_of_length(len: usize, offset: usize) -> Vec<f32> {
+        (0..len)
+            .map(|index| EDGE_MAGNITUDES[(offset + index) % EDGE_MAGNITUDES.len()])
+            .collect()
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn assert_neon_matches_scalar<const SIGN_MAGNITUDE: bool>(
+        coefficients: &[f32],
+        delta_inv: f32,
+    ) {
+        let mut scalar = vec![0i32; coefficients.len()];
+        let mut vector = vec![0i32; coefficients.len()];
+        quantize_row::<SIGN_MAGNITUDE>(coefficients, &mut scalar, delta_inv);
+        neon::quantize_row::<SIGN_MAGNITUDE>(coefficients, &mut vector, delta_inv);
+        assert_eq!(
+            vector,
+            scalar,
+            "len {} scale {delta_inv} sign magnitude {}",
+            coefficients.len(),
+            SIGN_MAGNITUDE
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_quantization_matches_the_scalar_path() {
+        for &delta_inv in &[1.0f32, 4.0, 0.25, 1.0e30, 1.0e-30] {
+            for len in 0..=40usize {
+                for offset in 0..EDGE_MAGNITUDES.len() {
+                    let coefficients = edges_of_length(len, offset);
+                    assert_neon_matches_scalar::<false>(&coefficients, delta_inv);
+                    assert_neon_matches_scalar::<true>(&coefficients, delta_inv);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_quantization_preserves_ties_overflow_nan_and_signed_zero() {
+        let coefficients = [0.625f32, 0.875, -0.625, -0.875];
+        let mut out = [0i32; 4];
+        neon::quantize_row::<true>(&coefficients, &mut out, 4.0);
+        assert_eq!(
+            out,
+            [
+                2,
+                4,
+                (0x8000_0000u32 | 2) as i32,
+                (0x8000_0000u32 | 4) as i32
+            ]
+        );
+
+        // NaN and -0.0 become zero; +-infinity saturate; -2^31 stays itself.
+        let edges = [
+            f32::NAN,
+            -0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -2_147_483_648.0,
+            0.0,
+        ];
+        let mut out = [0i32; 6];
+        neon::quantize_row::<false>(&edges, &mut out, 1.0);
+        assert_eq!(
+            out,
+            [0, 0, i32::MAX, i32::MIN, i32::MIN, 0],
+            "saturating cast must match the scalar path"
+        );
+        neon::quantize_row::<true>(&edges, &mut out, 1.0);
+        assert_eq!(
+            out,
+            [0, 0, i32::MAX, i32::MIN, i32::MIN, 0],
+            "sign-magnitude keeps i32::MIN as the largest magnitude"
+        );
     }
 
     #[test]

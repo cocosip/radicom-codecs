@@ -1,5 +1,5 @@
 //! Reconstruct HT detail bands directly into their wavelet rows.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 use super::super::cleanup::BlockOutput;
 use super::super::packet::DecodedBlock;
 use super::*;
@@ -8,7 +8,7 @@ pub(super) trait BandSample: crate::scratch::Word {
     type Scale: Copy;
     fn scale(encoded: u16, guard: u8, orientation: u8) -> Self::Scale;
     fn scalar(bits: i32, scale: Self::Scale) -> Self;
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     fn output(dst: &mut [Self], scale: Self::Scale) -> BlockOutput<'_>;
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     fn synthesize(wavelet: &wavelet::HtWaveletLayout, stripe: &mut [Self]) -> Result<(), String>;
@@ -34,7 +34,7 @@ impl BandSample for i32 {
             value
         }
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     fn output(dst: &mut [Self], shift: u32) -> BlockOutput<'_> {
         BlockOutput::Shifted(dst, shift)
     }
@@ -66,7 +66,7 @@ impl BandSample for f32 {
             value
         }
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     fn output(dst: &mut [Self], delta: f32) -> BlockOutput<'_> {
         BlockOutput::Dequantized(dst, delta)
     }
@@ -109,7 +109,7 @@ impl<'a, S: Copy> Block<'a, S> {
         cleanup: &mut CleanupDecoder,
     ) -> Result<(), String> {
         let missing = u32::from(self.item.zero_bitplanes);
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
         if cleanup.decode_into(
             self.item.data,
             self.width,

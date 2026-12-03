@@ -73,23 +73,35 @@ requires one zero DICOM alignment byte. A larger tail or a nonzero
 alignment byte fails the output check. Keep the original files for
 cross-decoding through both public DICOM transcoders.
 
-## JPEG 2000 AVX2
+## JPEG 2000 SIMD (AVX2 / NEON)
 
-JPEG 2000 Lossless and Lossy enable AVX2 by default on supported x86 and
-x86-64 CPUs. The default requires no environment variable or codec option.
-The codec reads `RADICOM_J2K_AVX2` on its first JPEG 2000 SIMD dispatch and
+Every hand-written JPEG 2000 kernel has an AVX2 backend on x86/x86-64 and a NEON
+backend on AArch64. Both are enabled by default and need no codec option: the
+x86 backend requires AVX2 at runtime, while AArch64 always has Advanced SIMD in
+its baseline, so the NEON backend is selected at compile time with no CPU
+detection.
+
+The codec reads `RADICOM_J2K_SIMD` on its first JPEG 2000 SIMD dispatch and
 caches the setting for the process. Set it to `0` before launching the process
-to disable AVX2. The fallback can still use SSE2 wavelet lifting and SSE4.1
-sample rounding and RGB packing. HTJ2K selects its kernels through runtime
-CPU detection.
+to disable the vector kernels; the pre-NEON name `RADICOM_J2K_AVX2` is still
+honoured with the same meaning. The x86 fallback can still use SSE2 wavelet
+lifting and SSE4.1 sample rounding and RGB packing. HTJ2K selects its kernels
+through the same dispatch.
+
+The scalar and vector paths produce byte-identical output, so the switch only
+changes timing. That is what makes it usable as the A/B control below and as
+the way to keep the scalar paths covered on AArch64, where the vector backend
+is otherwise always present; the `arm64` CI job re-runs the codecs with
+`RADICOM_J2K_SIMD=0` for exactly that reason.
 
 For SIMD comparisons, run the same Release binary in separate processes with
-AVX2 enabled and disabled for the two JPEG 2000 transfer syntaxes. Use
-identical inputs and codec settings and report both timings against the same
-pinned OpenJPEG build. Apply the performance gate to each case and direction
-for both Lossless and Lossy. With AVX2 enabled, Rust must take less time than
-OpenJPEG (Rust/reference < `1.00`). With AVX2 disabled, Rust may take up to
-5% longer (Rust/reference ≤ `1.05`). Benchmark HTJ2K with automatic dispatch.
+the vector kernels enabled and disabled for the two JPEG 2000 transfer
+syntaxes. Use identical inputs and codec settings and report both timings
+against the same pinned OpenJPEG build. Apply the performance gate to each case
+and direction for both Lossless and Lossy. With the kernels enabled, Rust must
+take less time than OpenJPEG (Rust/reference < `1.00`). With them disabled, Rust
+may take up to 5% longer (Rust/reference ≤ `1.05`). Benchmark HTJ2K with
+automatic dispatch.
 
 ## Shared Input and Timing Rules
 
@@ -223,7 +235,7 @@ layout for the same input codestream.
    reference.
 5. **Apply the performance gate.** For each case and direction, divide the
    Rust statistic by the corresponding reference statistic. Use the
-   [JPEG 2000 AVX2 limits](#jpeg-2000-avx2) for its two benchmark runs. For
+   [JPEG 2000 SIMD limits](#jpeg-2000-simd-avx2--neon) for its two benchmark runs. For
    the other codecs in this workflow a ratio of `1.05` or less passes. Follow the
    [retest procedure](#machine-variation-and-retests) if the result is unstable.
    After all applicable cases pass, run the [final checks](#retests-and-final-checks).

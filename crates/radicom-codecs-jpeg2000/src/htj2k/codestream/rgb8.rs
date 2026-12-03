@@ -5,10 +5,52 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use super::{ict_sample, ICT_B, ICT_CB, ICT_CR, ICT_G, ICT_R};
 
+#[cfg(target_arch = "aarch64")]
+#[path = "rgb8_neon.rs"]
+mod neon;
+
+/// Splits the interleaved pixels into the three MCT planes.
+///
+/// # Safety
+///
+/// The caller must have checked `simd_available()`: on x86 without AVX2 this
+/// dispatches to the AVX2 kernel. Both backends are bit-exact against the
+/// scalar formula, so the choice never changes the codestream.
+pub(super) unsafe fn reversible(pixels: &[[u8; 3]]) -> ([Vec<i32>; 3], [bool; 3]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon::reversible(pixels)
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        // SAFETY: the caller checked AVX2, as documented above.
+        unsafe { reversible_avx2(pixels) }
+    }
+}
+
+/// [`reversible`] for the irreversible (ICT) path.
+///
+/// # Safety
+///
+/// Same contract as [`reversible`].
+pub(super) unsafe fn irreversible(pixels: &[[u8; 3]]) -> ([Vec<f32>; 3], [bool; 3]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon::irreversible(pixels)
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        // SAFETY: the caller checked AVX2, as documented above.
+        unsafe { irreversible_avx2(pixels) }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-pub(super) fn reversible(pixels: &[[u8; 3]]) -> ([Vec<i32>; 3], [bool; 3]) {
+fn reversible_avx2(pixels: &[[u8; 3]]) -> ([Vec<i32>; 3], [bool; 3]) {
     transform(
         pixels,
         |[r, g, b], nonzero| {
@@ -23,8 +65,9 @@ pub(super) fn reversible(pixels: &[[u8; 3]]) -> ([Vec<i32>; 3], [bool; 3]) {
     )
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-pub(super) fn irreversible(pixels: &[[u8; 3]]) -> ([Vec<f32>; 3], [bool; 3]) {
+fn irreversible_avx2(pixels: &[[u8; 3]]) -> ([Vec<f32>; 3], [bool; 3]) {
     transform(
         pixels,
         |channels, nonzero| {
@@ -55,6 +98,7 @@ pub(super) fn irreversible(pixels: &[[u8; 3]]) -> ([Vec<f32>; 3], [bool; 3]) {
     )
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 fn record_nonzero(accumulators: &mut [__m256i; 3], values: [__m256i; 3]) {
     for (acc, value) in accumulators.iter_mut().zip(values) {
@@ -62,6 +106,7 @@ fn record_nonzero(accumulators: &mut [__m256i; 3], values: [__m256i; 3]) {
     }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 fn transform<T: crate::scratch::Word + PartialEq>(
     pixels: &[[u8; 3]],
@@ -112,11 +157,12 @@ fn transform<T: crate::scratch::Word + PartialEq>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::ict_sample;
     use super::*;
 
     #[test]
     fn transformed_samples_and_zero_flags_match_across_vector_boundaries() {
-        if !crate::wavelet::avx2_available() {
+        if !crate::wavelet::simd_available() {
             return;
         }
         for length in [1, 7, 8, 9, 17, 33] {
@@ -126,8 +172,9 @@ mod tests {
                 .map(|i| [(i * 127) as u8, (i * 57) as u8, (i * 9) as u8])
                 .collect();
             for pixels in [vec![[128; 3]; length], tail_color, varied] {
-                // SAFETY: Dispatch checked AVX2.
+                // SAFETY: the guard above checked that a vector backend exists.
                 let (integer, integer_empty) = unsafe { reversible(&pixels) };
+                // SAFETY: the guard above checked that a vector backend exists.
                 let (float, float_empty) = unsafe { irreversible(&pixels) };
                 for (i, pixel) in pixels.iter().enumerate() {
                     let [r, g, b] = pixel.map(|v| i32::from(v) - 128);

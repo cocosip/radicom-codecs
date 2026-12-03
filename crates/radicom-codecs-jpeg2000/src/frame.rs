@@ -14,6 +14,16 @@ use crate::htj2k::codestream as ht_codestream;
 #[path = "frame/ht_rgb8.rs"]
 pub(crate) mod ht_rgb8;
 
+/// NEON ports of the frame packing kernels. AArch64 has Advanced SIMD in its
+/// baseline, so these need no `#[target_feature]` and no runtime detection.
+#[cfg(target_arch = "aarch64")]
+#[path = "frame_neon.rs"]
+mod frame_neon;
+
+#[cfg(target_arch = "aarch64")]
+#[path = "frame/ht_rgb8_neon.rs"]
+pub(crate) mod ht_rgb8;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Layout {
     pub(crate) width: usize,
@@ -345,6 +355,13 @@ impl Layout {
                     } else {
                         prefix
                     };
+                    #[cfg(target_arch = "aarch64")]
+                    let prefix = if pixels >= 16 {
+                        frame_neon::pack_rgb8(red, green, blue, &mut bytes, shift, lower, upper);
+                        pixels / 16 * 16
+                    } else {
+                        prefix
+                    };
                     for (output, ((&r, &g), &b)) in
                         bytes[prefix * 3..].as_chunks_mut::<3>().0.iter_mut().zip(
                             red[prefix..]
@@ -532,7 +549,9 @@ pub(crate) fn encode_ht(
     ) {
         return Err("native source cannot use YBR_RCT or YBR_ICT".into());
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    // The fused RGB8 encoder wraps the `rgb8` transform kernels, which have an
+    // AVX2 and a NEON backend, so this fast path is available on both.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     if options.mct
         && layout.pi == PhotometricInterpretation::Rgb
         && layout.components == 3
@@ -540,12 +559,12 @@ pub(crate) fn encode_ht(
         && !layout.signed
         && layout.bits_allocated == 8
         && layout.bits_stored == 8
-        && crate::wavelet::avx2_available()
+        && crate::wavelet::simd_available()
     {
         let bytes = raw
             .get(..layout.frame_len)
             .ok_or("native frame is truncated")?;
-        // SAFETY: The packed RGB path requires AVX2, as checked above.
+        // SAFETY: `simd_available()` was checked in the condition above.
         return unsafe { ht_codestream::encode_rgb8(bytes, layout.width, layout.height, options) };
     }
     if layout.components == 1 && layout.bits_allocated == 16 && !options.reversible {
@@ -567,13 +586,19 @@ pub(crate) fn encode_ht(
             (((raw & mask) ^ flip) - center) as f32 * scale
         };
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let plane = if crate::wavelet::avx2_available() {
+        let plane = if crate::wavelet::simd_available() {
             // SAFETY: AVX2 availability was checked above.
             unsafe { normalized_mono16(pixels, center, mask, flip, scale, convert) }
         } else {
             pixels.iter().map(convert).collect()
         };
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(target_arch = "aarch64")]
+        let plane = if crate::wavelet::simd_available() {
+            frame_neon::normalized_mono16(pixels, center, mask, flip, scale, convert)
+        } else {
+            pixels.iter().map(convert).collect()
+        };
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
         let plane = pixels.iter().map(convert).collect();
         let component = Component::with_coefficients(
             0,
@@ -749,8 +774,8 @@ pub(crate) fn decode_ht_buffer(
         && !layout.ybr422
         && pixels >= 8
         && pixels.checked_mul(3) == Some(layout.frame_len)
-        && crate::wavelet::avx2_available();
-    let packed_mono = layout.components == 1 && crate::wavelet::avx2_available();
+        && crate::wavelet::simd_available();
+    let packed_mono = layout.components == 1 && crate::wavelet::simd_available();
     let mut parts = Vec::new();
     let planes = ht_codestream::decode_planes(
         data,
@@ -785,7 +810,7 @@ fn pack_ht_frame(
     if !convert_ybr && !planes.mct {
         if let [component] = planes.components.as_slice() {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            if component.irreversible.is_none() && crate::wavelet::avx2_available() {
+            if component.irreversible.is_none() && crate::wavelet::simd_available() {
                 if planes.deferred_last_53 {
                     if component.samples.len() != pixels {
                         return Err("decoded sample count mismatch".into());
@@ -815,17 +840,29 @@ fn pack_ht_frame(
                 // SAFETY: AVX2 is available and the component matches the validated layout.
                 return unsafe { pack_mono_integer(layout, component) };
             }
+            #[cfg(target_arch = "aarch64")]
+            if component.irreversible.is_none() && crate::wavelet::simd_available() {
+                return frame_neon::pack_mono(layout, component, pixels, planes.deferred_last_53);
+            }
             if let Some(coefficients) = component.irreversible.as_deref() {
                 let pixels = layout.width * layout.height;
                 if coefficients.len() != pixels {
                     return Err("decoded sample count mismatch".into());
                 }
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                if crate::wavelet::avx2_available() {
+                if crate::wavelet::simd_available() {
                     // SAFETY: AVX2 was detected, and layout and plane geometry agree.
                     return Ok(unsafe {
                         pack_mono_float_avx2(layout, coefficients, component.precision)
                     });
+                }
+                #[cfg(target_arch = "aarch64")]
+                if crate::wavelet::simd_available() {
+                    return Ok(frame_neon::pack_mono_float(
+                        layout,
+                        coefficients,
+                        component.precision,
+                    ));
                 }
             }
         }
@@ -834,6 +871,10 @@ fn pack_ht_frame(
     if packed_rgb8 && !convert_ybr {
         // SAFETY: AVX2 was detected. Component geometry and precision match the layout.
         return unsafe { ht_rgb8::pack(&planes, layout.width, layout.height) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if packed_rgb8 && !convert_ybr {
+        return ht_rgb8::pack(&planes, layout.width, layout.height);
     }
     pack_validated(layout, planes.into_samples(), convert_ybr)
 }
@@ -1143,6 +1184,50 @@ unsafe fn append_mono_bytes(samples: &[i32], signed: bool, output: &mut Vec<u8>)
 mod tests {
     use super::*;
 
+    /// Dispatch the integer mono packer to the vector backend of this target,
+    /// so the shared loops below exercise the NEON path on AArch64 and the
+    /// AVX2 path on x86.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn simd_pack_mono_integer(layout: &Layout, component: &Component) -> Result<Vec<u8>, String> {
+        // SAFETY: Every caller checks `simd_available()` first.
+        unsafe { pack_mono_integer(layout, component) }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn simd_pack_mono_integer(layout: &Layout, component: &Component) -> Result<Vec<u8>, String> {
+        frame_neon::pack_mono_integer(layout, component)
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn simd_pack_mono_float(layout: &Layout, plane: &[f32], precision: u8) -> Vec<u8> {
+        // SAFETY: Every caller checks `simd_available()` first.
+        unsafe { pack_mono_float_avx2(layout, plane, precision) }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn simd_pack_mono_float(layout: &Layout, plane: &[f32], precision: u8) -> Vec<u8> {
+        frame_neon::pack_mono_float(layout, plane, precision)
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn simd_pack_rgb8(
+        planes: &ht_codestream::ReconstructedPlanes,
+        width: usize,
+        height: usize,
+    ) -> Result<Vec<u8>, String> {
+        // SAFETY: Every caller checks `simd_available()` first.
+        unsafe { ht_rgb8::pack(planes, width, height) }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn simd_pack_rgb8(
+        planes: &ht_codestream::ReconstructedPlanes,
+        width: usize,
+        height: usize,
+    ) -> Result<Vec<u8>, String> {
+        ht_rgb8::pack(planes, width, height)
+    }
+
     fn mono8() -> Layout {
         Layout {
             width: 4,
@@ -1168,10 +1253,10 @@ mod tests {
         assert_eq!(bytes, raw);
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn ht_mono_integer_packing_matches_native_samples_and_range_errors() {
-        if !crate::wavelet::avx2_available() {
+        if !crate::wavelet::simd_available() {
             return;
         }
         for (allocated, stored, precision) in [(8, 8, 8), (8, 5, 8), (16, 12, 16), (16, 16, 16)] {
@@ -1202,8 +1287,7 @@ mod tests {
                         if let Some((index, sample)) = invalid {
                             component.samples[index] = sample;
                         }
-                        // SAFETY: AVX2 is available and the component matches the layout.
-                        let actual = unsafe { pack_mono_integer(&layout, &component) };
+                        let actual = simd_pack_mono_integer(&layout, &component);
                         let expected = pack_decoded(&layout, vec![component], false);
                         assert_eq!(actual, expected);
                     }
@@ -1212,10 +1296,10 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn ht_mono_float_packing_matches_native_samples() {
-        if !crate::wavelet::avx2_available() {
+        if !crate::wavelet::simd_available() {
             return;
         }
         for (allocated, stored, precision) in [(8, 8, 8), (8, 5, 8), (16, 12, 16), (16, 16, 16)] {
@@ -1263,20 +1347,16 @@ mod tests {
                                 .take(usize::from(allocated / 8))
                         })
                         .collect();
-                    // SAFETY: AVX2 is available and the frame size matches the input.
-                    assert_eq!(
-                        unsafe { pack_mono_float_avx2(&layout, &plane, precision) },
-                        expected
-                    );
+                    assert_eq!(simd_pack_mono_float(&layout, &plane, precision), expected);
                 }
             }
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn direct_ht_rgb8_matches_component_packing_for_both_transforms_and_tails() {
-        if !crate::wavelet::avx2_available() {
+        if !crate::wavelet::simd_available() {
             return;
         }
         let integer_pixels = [
@@ -1341,8 +1421,7 @@ mod tests {
                         mct,
                         deferred_last_53: false,
                     };
-                    // SAFETY: Runtime AVX2 support and complete planes were checked above.
-                    let actual = unsafe { ht_rgb8::pack(&planes, width, 1) }.unwrap();
+                    let actual = simd_pack_rgb8(&planes, width, 1).unwrap();
                     let expected = pack_decoded(&layout, planes.into_samples(), false).unwrap();
                     assert_eq!(
                         actual, expected,
@@ -1353,10 +1432,10 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn ht_mono_stripes_match_full_plane_at_internal_and_bottom_edges() {
-        if !crate::wavelet::avx2_available() {
+        if !crate::wavelet::simd_available() {
             return;
         }
         for (width, height) in [(512, 512), (513, 513)] {
@@ -1432,7 +1511,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn ht_rgb_stripes_reconstruct_chroma_at_the_last_row() {
         let width = 513;

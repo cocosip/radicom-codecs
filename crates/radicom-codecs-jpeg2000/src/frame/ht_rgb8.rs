@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn narrow_rgb_synthesis_matches_wide_and_restarts_on_out_of_range_rows() {
-        if !crate::wavelet::avx2_available() {
+        if !crate::wavelet::simd_available() {
             return;
         }
 

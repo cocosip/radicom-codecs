@@ -14,6 +14,10 @@ use crate::quantization::{
 use crate::tier1::{PassWeight, Tier1Decoder, Tier1Encoder};
 use crate::{tier2, wavelet};
 
+#[cfg(target_arch = "aarch64")]
+#[path = "codestream_neon.rs"]
+mod neon;
+
 pub(crate) const DEFAULT_LEVELS: i32 = 5;
 pub(crate) const DEFAULT_CODE_BLOCK: i32 = 64;
 const GUARD_BITS: u8 = 2;
@@ -113,7 +117,7 @@ pub(crate) fn encode_with_precincts(
                 levels as u8,
                 0,
                 0,
-                wavelet::jpeg2000_avx2_enabled(),
+                wavelet::jpeg2000_simd_enabled(),
             )?;
             float_planes.push(Vec::new());
         } else {
@@ -125,7 +129,7 @@ pub(crate) fn encode_with_precincts(
                 component.width as usize,
                 component.height as usize,
                 levels as u8,
-                wavelet::jpeg2000_avx2_enabled(),
+                wavelet::jpeg2000_simd_enabled(),
             )?;
             float_planes.push(plane);
         }
@@ -827,7 +831,7 @@ pub(crate) fn decode_with_mct(data: &[u8]) -> Result<(Vec<Component>, bool), Str
                 levels as u8,
                 0,
                 0,
-                wavelet::jpeg2000_avx2_enabled(),
+                wavelet::jpeg2000_simd_enabled(),
             )?;
             component.samples = coefficients;
         }
@@ -850,7 +854,7 @@ pub(crate) fn decode_with_mct(data: &[u8]) -> Result<(Vec<Component>, bool), Str
 fn round_plane(plane: Vec<f32>) -> Vec<i32> {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if wavelet::jpeg2000_avx2_enabled() {
+        if wavelet::jpeg2000_simd_enabled() {
             // SAFETY: Runtime detection selected AVX2.
             return unsafe { round_plane_avx2(plane) };
         }
@@ -858,6 +862,10 @@ fn round_plane(plane: Vec<f32>) -> Vec<i32> {
             // SAFETY: Runtime detection selected SSE4.1.
             return unsafe { round_plane_sse41(plane) };
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if wavelet::jpeg2000_simd_enabled() {
+        return neon::round_plane(plane);
     }
     round_plane_values(plane)
 }
@@ -885,7 +893,7 @@ unsafe fn round_plane_sse41(plane: Vec<f32>) -> Vec<i32> {
 fn round_samples<const QUANTIZE: bool>(source: &[f32], output: &mut [i32], step: f32) {
     debug_assert_eq!(source.len(), output.len());
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if source.len() >= 8 && wavelet::jpeg2000_avx2_enabled() {
+    if source.len() >= 8 && wavelet::jpeg2000_simd_enabled() {
         // SAFETY: The dispatcher checks CPU support before entering the kernel.
         unsafe { round_samples_avx2::<QUANTIZE>(source, output, step) };
         return;
@@ -894,6 +902,11 @@ fn round_samples<const QUANTIZE: bool>(source: &[f32], output: &mut [i32], step:
     if source.len() >= 4 && std::arch::is_x86_feature_detected!("sse4.1") {
         // SAFETY: SSE4.1 supplies fixed-mode rounding even with AVX2 disabled.
         unsafe { round_samples_sse41::<QUANTIZE>(source, output, step) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if source.len() >= 4 && wavelet::jpeg2000_simd_enabled() {
+        neon::round_samples::<QUANTIZE>(source, output, step);
         return;
     }
     round_samples_scalar::<QUANTIZE>(source, output, step);
@@ -1080,7 +1093,7 @@ mod tests {
         let (mut scalar, mut vector) = ([0; 17], [0; 17]);
         for (supported, decode, encode) in [
             (
-                wavelet::avx2_available(),
+                wavelet::simd_available(),
                 round_plane_avx2 as unsafe fn(Vec<f32>) -> Vec<i32>,
                 round_samples_avx2::<true> as unsafe fn(&[f32], &mut [i32], f32),
             ),
@@ -1099,6 +1112,85 @@ mod tests {
                 assert_eq!(scalar, vector);
             }
         }
+    }
+
+    /// Values whose rounding covers exact ties, both ends of the `i32` range,
+    /// signed zero, the smallest normal value, NaN and the infinities.
+    #[cfg(target_arch = "aarch64")]
+    const ROUNDING_EDGES: [f32; 22] = [
+        0.5,
+        -0.5,
+        1.5,
+        -1.5,
+        2.5,
+        -2.5,
+        3.5,
+        -3.5,
+        0.499_999_97,
+        -0.499_999_97,
+        -2_147_483_648.0,
+        2_147_483_520.0,
+        2_147_483_648.0,
+        -0.0,
+        0.0,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        1.0e30,
+        -1.0e30,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+
+    #[cfg(target_arch = "aarch64")]
+    fn rounding_values(len: usize, offset: usize) -> Vec<f32> {
+        (0..len)
+            .map(|index| ROUNDING_EDGES[(offset + index) % ROUNDING_EDGES.len()])
+            .collect()
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn assert_neon_samples_match_scalar<const QUANTIZE: bool>(values: &[f32], step: f32) {
+        let mut scalar = vec![0i32; values.len()];
+        let mut vector = vec![0i32; values.len()];
+        round_samples_scalar::<QUANTIZE>(values, &mut scalar, step);
+        neon::round_samples::<QUANTIZE>(values, &mut vector, step);
+        assert_eq!(
+            vector,
+            scalar,
+            "len {} step {step} quantize {}",
+            values.len(),
+            QUANTIZE
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_plane_and_sample_rounding_match_the_scalar_path() {
+        for len in 0..=40usize {
+            for offset in 0..ROUNDING_EDGES.len() {
+                let values = rounding_values(len, offset);
+                assert_eq!(
+                    neon::round_plane(values.clone()),
+                    round_plane_values(values.clone()),
+                    "plane len {len}"
+                );
+                for step in [1.0f32, 3.5, 0.125, 1.0e-30] {
+                    assert_neon_samples_match_scalar::<false>(&values, step);
+                    assert_neon_samples_match_scalar::<true>(&values, step);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_plane_rounding_saturates_and_clears_nan() {
+        let plane = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.5, -2.5, -0.0];
+        assert_eq!(
+            neon::round_plane(plane),
+            vec![0, i32::MAX, i32::MIN, 2, -2, 0]
+        );
     }
 
     fn pattern(width: usize, height: usize, seed: i32) -> Vec<i32> {

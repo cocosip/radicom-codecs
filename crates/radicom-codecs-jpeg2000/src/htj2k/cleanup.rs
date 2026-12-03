@@ -3,10 +3,21 @@
 //! Ported from the reference cleanup pass in `fo-dicom.PureCodecs`
 //! (`Jpeg2000HtStandardCleanupPassDecoder` / `...Encoder`).
 
+// One kernel module name on every architecture: x86 uses the AVX2 sources,
+// AArch64 the NEON twins.
+// The kernels live beside this file, in the `cleanup` directory.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-mod decode_avx2;
+#[path = "cleanup/decode_avx2.rs"]
+mod decode_simd;
+#[cfg(target_arch = "aarch64")]
+#[path = "cleanup/decode_neon.rs"]
+mod decode_simd;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-mod encode_avx2;
+#[path = "cleanup/encode_avx2.rs"]
+mod encode_simd;
+#[cfg(target_arch = "aarch64")]
+#[path = "cleanup/encode_neon.rs"]
+mod encode_simd;
 
 use super::tables::{
     UVLC_BIAS, UVLC_INITIAL, UVLC_LATER, UVLC_LATER_SHORT, UVLC_NEEDS_MORE_BITS, VLC_INITIAL,
@@ -17,14 +28,14 @@ const MEL_EXPONENTS: [u32; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5];
 
 #[derive(Default)]
 pub(crate) struct CleanupDecoder {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     magnitude_words: Vec<u32>,
     vlc_scratch: Vec<u16>,
     magnitude_scratch: Vec<u32>,
     coefficients: Vec<i32>,
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) enum BlockOutput<'a> {
     Raw(&'a mut [i32]),
     Shifted(&'a mut [i32], u32),
@@ -55,7 +66,7 @@ impl CleanupDecoder {
             return Err("HTJ2K cleanup pass requires a positive CUP bit-plane".into());
         }
 
-        // Include the VLC row terminator and zero lanes for the last AVX2 group.
+        // Include the VLC row terminator and zero lanes for the last vector group.
         let sstr = width.next_multiple_of(16) + 8;
         self.vlc_scratch.clear();
         self.vlc_scratch.resize(sstr * (height.div_ceil(2) + 1), 0);
@@ -65,13 +76,13 @@ impl CleanupDecoder {
         Ok((lcup - scup, sstr, bit_plane))
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     fn vector_groups(width: usize, height: usize, missing_msb: u32) -> bool {
-        width >= 16 && height >= 2 && missing_msb <= 23 && crate::wavelet::avx2_available()
+        width >= 16 && height >= 2 && missing_msb <= 23 && crate::wavelet::simd_available()
     }
 
-    /// Reconstructs eligible AVX2 code blocks directly in the wavelet plane.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    /// Reconstructs eligible vector code blocks directly in the wavelet plane.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     pub(super) fn decode_into(
         &mut self,
         data: &[u8],
@@ -97,11 +108,11 @@ impl CleanupDecoder {
         {
             return Err("HTJ2K code block exceeds its destination plane".into());
         }
-        // SAFETY: AVX2 is available, prepare padded the VLC rows, and the
+        // SAFETY: The vector kernel is available, prepare padded the VLC rows, and the
         // destination check covers every sample. A field needs at most 25 bits.
         unsafe {
-            decode_avx2::decode_rows(
-                decode_avx2::MagSgnBlock {
+            decode_simd::decode_rows(
+                decode_simd::MagSgnBlock {
                     data: &data[..length],
                     width,
                     height,
@@ -128,13 +139,13 @@ impl CleanupDecoder {
     ) -> Result<&[i32], String> {
         let (length, sstr, bit_plane) = self.prepare(data, width, height, missing_msb)?;
         self.coefficients.resize(width * height, 0);
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
         if Self::vector_groups(width, height, missing_msb) {
-            // SAFETY: AVX2 is available, prepare padded the VLC rows, and the
+            // SAFETY: The vector kernel is available, prepare padded the VLC rows, and the
             // coefficient buffer covers the whole block. A field needs at most 25 bits.
             unsafe {
-                decode_avx2::decode_rows(
-                    decode_avx2::MagSgnBlock {
+                decode_simd::decode_rows(
+                    decode_simd::MagSgnBlock {
                         data: &data[..length],
                         width,
                         height,
@@ -174,6 +185,7 @@ fn decode_mel_vlc(
     sstr: usize,
     scratch: &mut [u16],
 ) -> Result<(), String> {
+    // BMI2 is an x86 extension; AArch64 decodes MEL/VLC with the plain reader.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if std::arch::is_x86_feature_detected!("bmi2") {
         // SAFETY: Runtime dispatch verified BMI2 for the bit-reader shifts.
@@ -495,11 +507,11 @@ fn decode_mag_sgn_row(
     let row_count = (height - y).min(2);
     let rows = &mut coefficients[y * width..(y + row_count) * width];
     let (top, bottom) = rows.split_at_mut(width);
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if !bottom.is_empty() && crate::wavelet::avx2_available() {
-        // SAFETY: AVX2 was detected and the row pair is complete.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    if !bottom.is_empty() && crate::wavelet::simd_available() {
+        // SAFETY: The vector kernel is available and the row pair is complete.
         return unsafe {
-            decode_row_pair_avx2(
+            decode_row_pair(
                 reader, top, bottom, scratch, v_scratch, y, bit_plane, mmsbp2, initial,
             )
         };
@@ -518,7 +530,27 @@ fn decode_mag_sgn_row(
 #[allow(clippy::too_many_arguments)]
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn decode_row_pair_avx2(
+unsafe fn decode_row_pair(
+    reader: &mut ForwardSegmentReader<'_>,
+    top: &mut [i32],
+    bottom: &mut [i32],
+    scratch: &[u16],
+    v_scratch: &mut [u32],
+    y: usize,
+    bit_plane: i32,
+    mmsbp2: u32,
+    initial: bool,
+) -> Result<(), String> {
+    decode_mag_sgn_row_pairs::<true, true>(
+        reader, top, bottom, scratch, v_scratch, y, bit_plane, mmsbp2, initial,
+    )
+}
+
+/// NEON is baseline on AArch64, so the row pair needs no feature gate; the
+/// short quad it selects is the NEON kernel.
+#[allow(clippy::too_many_arguments)]
+#[cfg(target_arch = "aarch64")]
+unsafe fn decode_row_pair(
     reader: &mut ForwardSegmentReader<'_>,
     top: &mut [i32],
     bottom: &mut [i32],
@@ -536,7 +568,7 @@ unsafe fn decode_row_pair_avx2(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn decode_mag_sgn_row_pairs<const TWO_ROWS: bool, const AVX2: bool>(
+fn decode_mag_sgn_row_pairs<const TWO_ROWS: bool, const SIMD: bool>(
     reader: &mut ForwardSegmentReader<'_>,
     top: &mut [i32],
     bottom: &mut [i32],
@@ -570,11 +602,10 @@ fn decode_mag_sgn_row_pairs<const TWO_ROWS: bool, const AVX2: bool>(
         let previous_right_vn = prev_vn;
         prev_vn = 0;
         if let Some(bottom) = bottom {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            if AVX2 && top.len() == 2 && (1..=8).contains(&u) {
-                // SAFETY: AVX2 was detected before entering the loop.
-                let (samples, magnitudes) =
-                    unsafe { decode_short_quad_avx2(reader, inf, u, bit_plane) };
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+            if SIMD && top.len() == 2 && (1..=8).contains(&u) {
+                // SAFETY: The vector kernel is available before entering the loop.
+                let (samples, magnitudes) = unsafe { decode_short_quad(reader, inf, u, bit_plane) };
                 [top[0], bottom[0], top[1], bottom[1]] = samples;
                 v_scratch[quad] = previous_right_vn | magnitudes[0];
                 prev_vn = magnitudes[1];
@@ -606,7 +637,7 @@ fn decode_mag_sgn_row_pairs<const TWO_ROWS: bool, const AVX2: bool>(
     Ok(())
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 const SHORT_QUAD_ENDS: [[[u32; 16]; 16]; 8] = {
     // Each byte is the end offset of one of the four magnitude fields.
     let mut ends = [[[0; 16]; 16]; 8];
@@ -637,7 +668,7 @@ const SHORT_QUAD_ENDS: [[[u32; 16]; 16]; 8] = {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn decode_short_quad_avx2(
+unsafe fn decode_short_quad(
     reader: &mut ForwardSegmentReader<'_>,
     inf: u16,
     u: u32,
@@ -689,6 +720,18 @@ unsafe fn decode_short_quad_avx2(
             _mm_extract_epi32::<3>(vn) as u32,
         ],
     )
+}
+
+/// NEON is baseline on AArch64, so the short quad runs without a feature gate.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn decode_short_quad(
+    reader: &mut ForwardSegmentReader<'_>,
+    inf: u16,
+    u: u32,
+    bit_plane: i32,
+) -> ([i32; 4], [u32; 2]) {
+    decode_simd::short_quad(reader, inf, u, bit_plane)
 }
 
 #[inline]
@@ -1242,19 +1285,20 @@ pub(super) fn encode_cleanup(
         return Err("HTJ2K cleanup pass requires a positive CUP bit-plane".into());
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if width >= 16 && crate::wavelet::avx2_available() {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    if width >= 16 && crate::wavelet::simd_available() {
         let (mut mel, mut vlc, mut ms) = encoder.writers();
-        // SAFETY: The CPU supports AVX2. The kernel pads partial groups before vector loads.
+        // SAFETY: The CPU supports the vector kernel. It pads partial groups
+        // before vector loads.
         unsafe {
-            encode_avx2::encode_rows(coefficients, width, bit_plane, &mut mel, &mut vlc, &mut ms)
+            encode_simd::encode_rows(coefficients, width, bit_plane, &mut mel, &mut vlc, &mut ms)
         };
         return Ok(encoder.finish(mel, vlc, ms));
     }
     encode_quad_rows(encoder, coefficients, width, height, bit_plane)
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_reversible_plane(
     encoder: &mut CleanupEncoder,
@@ -1270,9 +1314,10 @@ pub(super) fn encode_reversible_plane(
         return Err("HTJ2K cleanup pass requires a positive CUP bit-plane".into());
     }
     let (mut mel, mut vlc, mut ms) = encoder.writers();
-    // SAFETY: The caller checked AVX2 and the rows come from a validated subband.
+    // SAFETY: The caller checked the vector kernel and the rows come from a
+    // validated subband.
     let present = unsafe {
-        encode_avx2::encode_block_rows::<true, false>(
+        encode_simd::encode_block_rows::<true, false>(
             coefficients,
             width,
             height,
@@ -1288,7 +1333,7 @@ pub(super) fn encode_reversible_plane(
     Ok(encoder.finish_optional(present, mel, vlc, ms))
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn encode_quantized_plane(
     encoder: &mut CleanupEncoder,
     plane: &[f32],
@@ -1302,9 +1347,9 @@ pub(super) fn encode_quantized_plane(
     // SAFETY: f32 and i32 share size and alignment. All bit patterns are valid
     // i32 values and the quantizing kernel reads them back as f32 lanes.
     let words = unsafe { std::slice::from_raw_parts(plane.as_ptr().cast(), plane.len()) };
-    // SAFETY: The caller detected AVX2 and validated the block geometry.
+    // SAFETY: The caller detected the vector kernel and validated the block geometry.
     let present = unsafe {
-        encode_avx2::encode_block_rows::<false, true>(
+        encode_simd::encode_block_rows::<false, true>(
             words,
             width,
             height,
@@ -1320,7 +1365,7 @@ pub(super) fn encode_quantized_plane(
     encoder.finish_optional(present, mel, vlc, ms)
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 impl CleanupEncoder {
     fn finish_optional(
         &mut self,
@@ -1574,14 +1619,14 @@ fn store_initial_state(
 }
 
 fn prepare_quad_row(top: &[i32], bottom: &[i32], bit_plane: i32, quads: &mut [QuadInfo]) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    let start = if bottom.len() >= 4 && crate::wavelet::avx2_available() {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    let start = if bottom.len() >= 4 && crate::wavelet::simd_available() {
         // SAFETY: Both rows contain four samples per complete pair of quads.
-        unsafe { prepare_quad_pairs_avx2(top, bottom, bit_plane, quads) }
+        unsafe { prepare_quad_pairs(top, bottom, bit_plane, quads) }
     } else {
         0
     };
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     let start = 0;
     for (index, quad) in quads.iter_mut().enumerate().skip(start) {
         *quad = read_quad(top, bottom, index * 2, bit_plane);
@@ -1590,7 +1635,7 @@ fn prepare_quad_row(top: &[i32], bottom: &[i32], bit_plane: i32, quads: &mut [Qu
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn prepare_quad_pairs_avx2(
+unsafe fn prepare_quad_pairs(
     top: &[i32],
     bottom: &[i32],
     bit_plane: i32,
@@ -1668,6 +1713,17 @@ unsafe fn prepare_quad_pairs_avx2(
         count += 2;
     }
     count
+}
+
+/// NEON is baseline on AArch64, so the quad preparation runs without a gate.
+#[cfg(target_arch = "aarch64")]
+unsafe fn prepare_quad_pairs(
+    top: &[i32],
+    bottom: &[i32],
+    bit_plane: i32,
+    quads: &mut [QuadInfo],
+) -> usize {
+    encode_simd::prepare_quad_pairs(top, bottom, bit_plane, quads)
 }
 
 #[inline]
@@ -1839,7 +1895,7 @@ impl MelWriter {
         self.threshold = 1 << MEL_EXPONENTS[self.k];
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     fn encode_zeros(&mut self, mut count: u32) {
         while count >= self.threshold - self.run {
             count -= self.threshold - self.run;
@@ -1996,7 +2052,7 @@ impl MagSgnWriter {
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     fn encode_pair(&mut self, bits: u64, length: u32) {
         // encode() and encode_pair() both leave fewer than 32 bits pending.
         let pending = self.used_bits;
@@ -2091,10 +2147,10 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn fused_quantization_matches_packed_cleanup() {
-        if !crate::wavelet::avx2_available() {
+        if !crate::wavelet::simd_available() {
             return;
         }
         let stride = 53;
@@ -2143,10 +2199,10 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn reversible_plane_cleanup_matches_scalar_packing() {
-        if !crate::wavelet::avx2_available() {
+        if !crate::wavelet::simd_available() {
             return;
         }
         let stride = 41;
@@ -2206,7 +2262,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn magnitude_pair_writes_match_single_bits_across_carry_and_stuffing() {
         for prefix in [0, 0xff00_0000] {
@@ -2242,10 +2298,10 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn subthreshold_groups_match_scalar_cleanup_with_live_neighbors() {
-        if !crate::wavelet::avx2_available() {
+        if !crate::wavelet::simd_available() {
             return;
         }
         let height = 9;
@@ -2288,10 +2344,10 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn magnitude_vectors_match_quad_decoder_through_segment_end() {
-        if !crate::wavelet::avx2_available() {
+        if !crate::wavelet::simd_available() {
             return;
         }
         let (width, height, stride) = (48, 8, 56);
@@ -2337,10 +2393,11 @@ mod tests {
                     &mut expected,
                     &mut vec![0; width + 4],
                 );
-                // SAFETY: AVX2 was detected, and all rows contain complete groups.
+                // SAFETY: The vector kernel was detected, and all rows contain
+                // complete groups.
                 let vector = unsafe {
-                    decode_avx2::decode_rows(
-                        decode_avx2::MagSgnBlock {
+                    decode_simd::decode_rows(
+                        decode_simd::MagSgnBlock {
                             data,
                             width,
                             height,
@@ -2362,10 +2419,10 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn direct_plane_stores_match_raw_samples_and_preserve_row_padding() {
-        if !crate::wavelet::avx2_available() {
+        if !crate::wavelet::simd_available() {
             return;
         }
         for (width, height) in [(32, 6), (16, 5), (17, 3), (22, 4), (27, 5), (63, 7)] {
@@ -2373,7 +2430,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     fn check_direct_plane_stores(width: usize, height: usize) {
         let (stride, origin) = (width + 7, 3);
         let samples: Vec<_> = (0..width * height)
@@ -2451,11 +2508,11 @@ mod tests {
         // The last real quad must still be validated when its right lane is absent.
         decoder.vlc_scratch[2 * width.div_ceil(2) - 1] = u16::MAX;
         let mut actual = vec![0; samples.len()];
-        // SAFETY: AVX2 was detected, prepare padded both scratch buffers, and
-        // the output holds all rows.
+        // SAFETY: The vector kernel was detected, prepare padded both scratch
+        // buffers, and the output holds all rows.
         let error = unsafe {
-            decode_avx2::decode_rows(
-                decode_avx2::MagSgnBlock {
+            decode_simd::decode_rows(
+                decode_simd::MagSgnBlock {
                     data: &segment[..length],
                     width,
                     height,
@@ -2589,10 +2646,10 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
-    fn avx2_quad_preserves_samples_and_reader_position() {
-        if !crate::wavelet::avx2_available() {
+    fn short_quad_preserves_samples_and_reader_position() {
+        if !crate::wavelet::simd_available() {
             return;
         }
         let data = [0xfe, 0xff, 0x7d, 0xa7, 0xff, 0x20, 0x78, 0x91, 0x32];
@@ -2609,8 +2666,8 @@ mod tests {
                         let b = decode_sample::<1>(&mut scalar, info, u, 17);
                         let c = decode_sample::<2>(&mut scalar, info, u, 17);
                         let d = decode_sample::<3>(&mut scalar, info, u, 17);
-                        // SAFETY: AVX2 is available and the quad fits in one word.
-                        let decoded = unsafe { decode_short_quad_avx2(&mut vector, info, u, 17) };
+                        // SAFETY: The vector kernel is available and the quad fits in one word.
+                        let decoded = unsafe { decode_short_quad(&mut vector, info, u, 17) };
                         assert_eq!(decoded, ([a.0, b.0, c.0, d.0], [b.1, d.1]));
                         assert_eq!(vector.fetch(32), scalar.fetch(32));
                     }
