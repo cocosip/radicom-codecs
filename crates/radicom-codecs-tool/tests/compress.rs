@@ -62,6 +62,33 @@ fn read(path: &Path) -> DicomFile {
     DicomFile::open(path).expect("open DICOM")
 }
 
+/// A 4x3 packed `YBR_FULL_422` frame: two bytes per pixel, whole Y1/Y2/Cb/Cr
+/// groups, which is the layout RLE Lossless and JPEG-LS reject up front.
+fn write_ybr422_sample(path: &Path) {
+    let mut dataset = Dataset::new();
+    dataset.set_transfer_syntax(syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone());
+    dataset.insert_str(Tag::SOP_CLASS_UID, Vr::Ui, "1.2.840.10008.5.1.4.1.1.2");
+    dataset.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4.5.6.7.10");
+    dataset.insert_value(Tag::ROWS, 3u16);
+    dataset.insert_value(Tag::COLUMNS, 4u16);
+    dataset.insert_value(Tag::BITS_ALLOCATED, 8u16);
+    dataset.insert_value(Tag::BITS_STORED, 8u16);
+    dataset.insert_value(Tag::HIGH_BIT, 7u16);
+    dataset.insert_value(Tag::SAMPLES_PER_PIXEL, 3u16);
+    dataset.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
+    dataset.insert_value(Tag::PLANAR_CONFIGURATION, 0u16);
+    dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "YBR_FULL_422");
+    // `Rows * Columns * 2` = 24 bytes: 4x3 pixels of whole Y1/Y2/Cb/Cr groups.
+    let frame: Vec<u8> = (0..24u8).map(|value| value.wrapping_mul(11)).collect();
+    {
+        let mut pixel = PixelData::create_new(&mut dataset).expect("pixel data");
+        pixel.add_frame(&frame).expect("frame");
+    }
+    DicomFile::from_dataset(dataset)
+        .save(path)
+        .expect("save sample");
+}
+
 fn frames_of(dataset: &Dataset) -> Vec<Vec<u8>> {
     let pixel = PixelDataRef::from_dataset(dataset).expect("pixel data");
     (0..pixel.number_of_frames())
@@ -226,6 +253,38 @@ fn unsupported_formats_are_skipped_without_writing_a_file() {
             .any(|outcome| outcome.status == Status::Success),
         "the remaining formats still run"
     );
+}
+
+/// A packed `YBR_FULL_422` source is representable by most targets, so the
+/// pre-classification must stay narrow: only RLE Lossless and JPEG-LS, whose
+/// encoders reject the subsampled layout, are reported up front.
+#[test]
+fn packed_ybr422_is_unsupported_only_where_the_encoder_rejects_it() {
+    let dir = temp_dir("ybr422");
+    let input = dir.join("study.dcm");
+    write_ybr422_sample(&input);
+    let file = read(&input);
+
+    let outcomes = compress(&file, &input, Some(&dir), None).expect("compress");
+
+    for outcome in &outcomes {
+        let expected = match outcome.suffix {
+            "rle" | "jpegls_lossless" | "jpegls_near_lossless" => Status::Unsupported,
+            _ => Status::Success,
+        };
+        assert_eq!(
+            outcome.status, expected,
+            "{}: {}",
+            outcome.suffix, outcome.message
+        );
+        if expected == Status::Unsupported {
+            assert!(
+                !outcome.output_path.exists(),
+                "{} must not leave a file behind",
+                outcome.suffix
+            );
+        }
+    }
 }
 
 #[test]

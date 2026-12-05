@@ -221,10 +221,32 @@ pub fn compress(
 
 /// Targets this image cannot be encoded to are skipped before transcoding, the
 /// way the fo-dicom reference tool pre-classifies them, so no partial or failed
-/// file is written. Only the JPEG sequential family has a shape matrix worth
-/// rejecting up front; every other target reports its own error.
+/// file is written. Covers the deterministic shape limits of RLE Lossless,
+/// JPEG-LS, and the sequential JPEG family; every other target reports its own
+/// error.
 /// Explains when the target syntax cannot represent the source pixel layout.
 pub fn unsupported_reason(target: &TargetFormat, pixel: &PixelDataRef<'_>) -> Option<String> {
+    let samples = pixel.samples_per_pixel();
+    let photometric = pixel.photometric_interpretation();
+    // RLE Lossless codes one byte per plane per pixel and cannot hold shared
+    // chroma; its encoder rejects a subsampled layout.
+    if target.suffix == "rle" && samples > 1 && photometric.is_some_and(|pi| pi.is_subsampled()) {
+        return Some(
+            "RLE Lossless cannot represent a subsampled PhotometricInterpretation.".to_owned(),
+        );
+    }
+    // JPEG-LS codes three full-resolution component planes, so its three-sample
+    // contract is RGB or YBR_FULL. A packed subsampled layout needs the separate
+    // unpacking contract its encoder does not implement.
+    if matches!(target.suffix, "jpegls_lossless" | "jpegls_near_lossless")
+        && samples == 3
+        && !matches!(
+            photometric,
+            Some(PhotometricInterpretation::Rgb | PhotometricInterpretation::YbrFull)
+        )
+    {
+        return Some("JPEG-LS codes three components only as RGB or YBR_FULL.".to_owned());
+    }
     let process2_4 = target.suffix == "jpeg_process2_4";
     if !process2_4 && target.suffix != "jpeg_baseline" {
         return None;
@@ -233,7 +255,6 @@ pub fn unsupported_reason(target: &TargetFormat, pixel: &PixelDataRef<'_>) -> Op
         return None;
     };
     let bits_stored = pixel.bits_stored();
-    let samples = pixel.samples_per_pixel();
     // Process 2/4 carries the 12-bit monochrome case that Process 1 cannot.
     if process2_4
         && bits_allocated == 16
