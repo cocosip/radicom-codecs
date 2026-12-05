@@ -17,6 +17,17 @@ Pass a format and a case stem after the run count to restrict the measurement.
 Decode fixtures time the supplied codestream. Native fixtures also check that
 the lossless round trip preserves every pixel byte.
 
+Targets whose syntax cannot represent a fixture are skipped up front by
+`radicom_codecs_tool::unsupported_reason`, the same table the compression CLI
+uses, so a skip line always states the real limit. A lossless target may still
+normalize the native layout: the JPEG 2000 adapter converts packed `YBR_FULL` /
+`YBR_FULL_422` to full-resolution RGB, so `ybr422.dcm` round-trips exactly in
+RGB while the native frame grows from 131072 to 196608 bytes. Such a widening is
+accepted only when the decoded frame length equals `Rows * Columns * 3 * frames`
+and the destination is labelled `RGB`, and only when re-encoding that decoded
+frame reproduces the original codestream byte for byte; every other pixel
+difference fails.
+
 ## Rust and C/C++
 
 Use an x64 Visual Studio Developer PowerShell. Follow the
@@ -46,6 +57,16 @@ differ. A decode-only fixture sends the same stored frame payload to both
 decoders. File I/O, startup, pipe transfer, and one warm-up call precede the
 timed iterations.
 The validation document describes additional controls for performance acceptance.
+
+The native adapter requires interleaved RGB or one sample per pixel, so the
+packed `ybr422.dcm` fixture is decode-comparable only through
+`ref-jpeg422.dcm`. The two 4:2:2 directions are already covered without it:
+Rust decoding a real 4:2:2 codestream runs on `ref-jpeg422.dcm`, and RGB to
+4:2:2 encoding runs on `rgb8-odd.dcm`. Feeding the packed frame to the adapter
+would compare different inputs, because Rust passes `YBR_FULL_422` through as
+YCbCr while the reference begins from RGB, so the codestreams could never match.
+`compare ... all ybr422` therefore reports `layout is outside the native adapter`
+and exits with `comparison did not complete successfully`, which is expected.
 
 ## Regenerate the Corpus
 

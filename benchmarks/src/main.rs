@@ -223,15 +223,6 @@ fn benchmark(dir: &Path, runs: usize, format: Option<&str>, selected: Option<&st
                     );
                     continue;
                 }
-                if pi == Some("YBR_FULL_422")
-                    && !matches!(target.suffix, "jpeg_baseline" | "jpeg_process2_4")
-                {
-                    eprintln!(
-                        "skip {id} {}: this fixture benchmarks packed YBR through sequential JPEG",
-                        target.suffix
-                    );
-                    continue;
-                }
                 if let Some(reason) = unsupported_reason(target, &pixels) {
                     eprintln!("skip {id} {}: {reason}", target.suffix);
                     continue;
@@ -256,7 +247,40 @@ fn encode(id: &str, source: &Dataset, target: &TargetFormat, runs: usize) -> Res
     let original = pixels(source)?;
     let restored = pixels(&expected)?;
     if !target.syntax.is_lossy() && original != restored {
-        return Err("lossless round trip changed the pixels".into());
+        // A lossless codec may normalize a subsampled native layout instead of
+        // preserving it: JPEG 2000 converts packed YBR_FULL_422 to
+        // full-resolution RGB, so the round trip is exact in RGB space while the
+        // native frame grows. Only that documented widening is accepted; any
+        // other difference, including a dropped component, still fails.
+        let normalized = normalized_rgb_frame_len(source)?;
+        let label = PixelDataRef::from_dataset(&expected)?
+            .photometric_interpretation()
+            .and_then(|pi| pi.as_str());
+        if normalized != Some(restored.len()) || label != Some("RGB") {
+            return Err("lossless round trip changed the pixels".into());
+        }
+        // Framing alone cannot prove the widening was lossless, so re-encode the
+        // normalized frame. A codestream is a deterministic function of the
+        // samples, so encoding the decoded RGB frame reproduces the first
+        // codestream exactly only when those samples equal the planes the
+        // encoder derived from the packed YBR source.
+        //
+        // ponytail: this proves the decode side and the frame the encoder
+        // actually coded, not that the encoder's YBR-to-RGB step is itself
+        // lossless -- a codec that quantized on encode would decode to its own
+        // quantized output and still re-encode identically. Encoder-side loss on
+        // a lossless syntax is caught by the byte-equality path that every
+        // non-normalizing fixture uses, and by the `ref-*` interop fixtures.
+        let reencoded = expected.clone_with_syntax(target.syntax.clone(), params.clone())?;
+        if pixels(&reencoded)? != pixels(&encoded)? {
+            return Err("lossless normalization did not re-encode identically".into());
+        }
+        eprintln!(
+            "{id} {}: lossless normalization widened the native frame from {} to {} bytes",
+            target.suffix,
+            original.len(),
+            restored.len()
+        );
     }
     let elapsed = time(runs, convert)?;
     println!(
@@ -307,6 +331,36 @@ fn pixels(dataset: &Dataset) -> Result<Vec<u8>> {
     Ok(output)
 }
 
+/// Native length of the full-resolution three-sample layout: what a lossless
+/// codec must produce when it normalizes a packed YBR source to RGB.
+///
+/// Only `YBR_FULL` and `YBR_FULL_422` qualify, matching the set the JPEG 2000
+/// adapter converts (`frame::converted_from_ybr`). `None` keeps every other
+/// source on the strict byte-equality path.
+/// The caller pairs this framing check with `encode`'s re-encode comparison, so a
+/// wrong-length or non-RGB widening still fails.
+fn normalized_rgb_frame_len(source: &Dataset) -> Result<Option<usize>> {
+    let view = PixelDataRef::from_dataset(source)?;
+    if !matches!(
+        view.photometric_interpretation(),
+        Some(
+            radicom::pixel::photometric::PhotometricInterpretation::YbrFull
+                | radicom::pixel::photometric::PhotometricInterpretation::YbrFull422
+        )
+    ) || view.samples_per_pixel() != 3
+    {
+        return Ok(None);
+    }
+    let frames = usize::try_from(view.number_of_frames())?;
+    Ok(Some(
+        usize::try_from(view.width())?
+            * usize::try_from(view.height())?
+            * 3
+            * usize::from(view.bits_allocated()? / 8)
+            * frames,
+    ))
+}
+
 fn pixel_size(dataset: &Dataset) -> Result<usize> {
     let view = PixelDataRef::from_dataset(dataset)?;
     let mut len = 0;
@@ -314,4 +368,85 @@ fn pixel_size(dataset: &Dataset) -> Result<usize> {
         len += usize::try_from(view.get_frame(index)?.size())?;
     }
     Ok(len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use radicom::model::tag::Tag;
+    use radicom::model::vr::Vr;
+
+    fn frame(bits: u16, samples: u16, photometric: &str, columns: u16) -> Dataset {
+        let mut dataset = Dataset::new();
+        dataset.set_transfer_syntax(syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone());
+        dataset.insert_value(Tag::ROWS, 2u16);
+        dataset.insert_value(Tag::COLUMNS, columns);
+        dataset.insert_value(Tag::BITS_ALLOCATED, bits);
+        dataset.insert_value(Tag::BITS_STORED, bits);
+        dataset.insert_value(Tag::HIGH_BIT, bits - 1);
+        dataset.insert_value(Tag::SAMPLES_PER_PIXEL, samples);
+        dataset.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
+        dataset.insert_value(Tag::PLANAR_CONFIGURATION, 0u16);
+        dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, photometric);
+        let len = usize::from(columns) * 2 * usize::from(samples) * usize::from(bits / 8);
+        let mut pixel = PixelData::create_new(&mut dataset).expect("pixel data");
+        pixel.add_frame(vec![0u8; len]).expect("frame");
+        dataset
+    }
+
+    #[test]
+    fn only_ybr_sources_expect_a_widened_rgb_frame() {
+        // 4x2 packed 4:2:2 is 16 bytes and normalizes to 4x2x3 = 24 RGB bytes.
+        assert_eq!(
+            normalized_rgb_frame_len(&frame(8, 3, "YBR_FULL_422", 4)).unwrap(),
+            Some(24)
+        );
+        assert_eq!(
+            normalized_rgb_frame_len(&frame(8, 3, "YBR_FULL", 4)).unwrap(),
+            Some(24)
+        );
+        // Already full resolution: the round trip must stay byte exact.
+        assert_eq!(
+            normalized_rgb_frame_len(&frame(8, 3, "RGB", 4)).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalized_rgb_frame_len(&frame(8, 1, "MONOCHROME2", 4)).unwrap(),
+            None
+        );
+    }
+
+    /// The re-encode identity is the only thing proving the widening preserved
+    /// the samples, so prove it is not vacuous: a single changed RGB sample must
+    /// produce a different codestream.
+    #[test]
+    fn reencoding_a_changed_rgb_frame_differs() {
+        radicom_codecs::install();
+        let source = DicomFile::open("fixtures/ybr422.dcm").expect("fixture").dataset;
+        let target = select_formats(Some("j2k_lossless"))
+            .expect("format")
+            .remove(0);
+        let encoded = source
+            .clone_with_syntax(target.syntax.clone(), params_for(&target))
+            .expect("encode");
+        let mut decoded = decode(&encoded).expect("decode");
+        let mut raw = pixels(&decoded).expect("pixels");
+        assert_eq!(raw.len(), 196608);
+        // Flip one least-significant bit of the first decoded RGB sample.
+        raw[0] ^= 1;
+        decoded.remove(&radicom::model::tag::Tag::PIXEL_DATA);
+        decoded.remove(&radicom::model::tag::Tag::NUMBER_OF_FRAMES);
+        PixelData::create_new(&mut decoded)
+            .expect("pixel data")
+            .add_frame(&raw)
+            .expect("frame");
+        let reencoded = decoded
+            .clone_with_syntax(target.syntax.clone(), params_for(&target))
+            .expect("re-encode");
+        assert_ne!(
+            pixels(&reencoded).expect("codestream"),
+            pixels(&encoded).expect("codestream"),
+            "a changed sample must change the codestream"
+        );
+    }
 }
