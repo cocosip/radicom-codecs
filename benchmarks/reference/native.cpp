@@ -129,11 +129,23 @@ static size_t openjpeg(const Frame& f, unsigned syntax, bool encode,
                 image->comps[c].data[i] = int((value & ((1u << f.stored) - 1)) ^ sign) - int(sign);
             }
         }
+        // Mirror the Rust encoder's layer list so both sides code the same
+        // codestream: every default rate level above `rate`, then `rate`
+        // scaled by the stored/allocated precision, then a final lossless
+        // layer for the reversible syntax.
+        const double rate = syntax == 91 ? 16.0 : 20.0;
+        const double levels[] = {1280, 640, 320, 160, 80, 40, 20, 10, 5};
+        std::vector<double> rates;
+        for (const double level : levels)
+            if (level > rate) rates.push_back(level);
+        rates.push_back(rate * double(f.stored) / double(f.storage * 8));
+        if (syntax != 91) rates.push_back(0.0);
+        if (rates.size() > 100) return 0;
         opj_cparameters_t params;
         opj_set_default_encoder_parameters(&params);
-        params.tcp_numlayers = 1;
+        params.tcp_numlayers = int(rates.size());
         params.cp_disto_alloc = 1;
-        params.tcp_rates[0] = syntax == 91 ? 16 : 0;
+        for (size_t i = 0; i < rates.size(); ++i) params.tcp_rates[i] = float(rates[i]);
         params.irreversible = syntax == 91;
         params.tcp_mct = f.rgb;
         if (!opj_setup_encoder(codec.get(), &params, image.get())
@@ -203,7 +215,9 @@ static size_t jpeg_ls(const Frame& f, unsigned syntax, bool encode, const uint8_
         charls_frame_info frame{f.width, f.height, int32_t(f.stored), int32_t(f.samples)};
         if (!handle || Charls_jpegls_encoder_set_frame_info(handle.get(), &frame)
             || Charls_jpegls_encoder_set_near_lossless(handle.get(), syntax == 81 ? 3 : 0)
-            || Charls_jpegls_encoder_set_interleave_mode(handle.get(), static_cast<charls_interleave_mode>(f.samples == 1 ? 0 : 1))
+            // Rust derives sample interleaving for an interleaved source, so the
+            // reference must request it instead of CharLS's line default.
+            || Charls_jpegls_encoder_set_interleave_mode(handle.get(), static_cast<charls_interleave_mode>(f.samples == 1 ? 0 : 2))
             || Charls_jpegls_encoder_set_destination_buffer(handle.get(), output, capacity)
             || Charls_jpegls_encoder_encode_from_buffer(handle.get(), input, input_size, 0)
             || Charls_jpegls_encoder_get_bytes_written(handle.get(), &bytes)) return 0;
@@ -243,8 +257,10 @@ static size_t benchmark_frame(
             info.isUsingColorTransform = frame->rgb != 0;
             info.isReversible = syntax != 203;
             Htj2k_outdata encoded{output, 0};
+            // -1 keeps OpenJPH's own progression default (RPCL), which is what
+            // the Rust encoder and fo-dicom's managed codec request.
             const auto result = InvokeHTJ2KEncodeFrame(&encoded, input, input_size, &info,
-                syntax == 202 ? 2 : 0, capacity, frame->storage, 0, 0);
+                syntax == 202 ? 2 : -1, capacity, frame->storage, 0, 0);
             return result == Success ? encoded.size_outbuffer : 0;
         } else {
             Decoded_outdata decoded{output, 0};

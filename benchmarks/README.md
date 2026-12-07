@@ -48,6 +48,20 @@ The supplied native library provides the other codec exports. The RLE samples
 are supported by the Rust benchmark. The reference native library has no
 C/C++ RLE codec.
 
+Both sides run the same effective settings, so the byte comparison measures the
+codestream rather than a configuration difference. The native runner configures
+OpenJPEG with the rate list the Rust encoder builds, keeps the HTJ2K bridge on
+OpenJPH's default progression order (RPCL, which is what fo-dicom and Rust
+request), and asks CharLS for the sample interleaving Rust derives for an
+interleaved source. HTJ2K comments still carry the encoder version, so set
+`RADICOM_HTJ2K_COM` to the reference string for the byte check as described in
+the validation document.
+
+PALETTE COLOR input is coded as one grayscale component by both sides: the
+reference maps the index plane to `TJPF_GRAY` and Rust selects the grayscale
+color space, so the JFIF APP0 and component ID match as well. The DICOM LUT is
+left in the dataset.
+
 The comparison loads the fixture directory once and starts one C/C++ process
 for the entire matrix. Rust calls its own codec in the main process. It sends
 frames and parameters through a binary pipe to the native process, which calls

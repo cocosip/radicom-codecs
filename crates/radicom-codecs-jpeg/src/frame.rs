@@ -578,12 +578,7 @@ pub(crate) fn encode_lossless(
         ));
     }
     let mut encoded_frames = Vec::new();
-    let colorspace = if layout.photometric == PhotometricInterpretation::PaletteColor {
-        // TurboJPEG treats the index plane as grayscale. DICOM retains the LUT.
-        JpegColorSpace::Grayscale
-    } else {
-        JpegColorSpace::from_photometric(layout.photometric)
-    };
+    let colorspace = JpegColorSpace::from_photometric(layout.photometric);
     for frame_index in 0..src.number_of_frames() {
         let buffer = src
             .get_frame(frame_index)

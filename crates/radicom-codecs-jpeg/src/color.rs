@@ -24,7 +24,8 @@ mod neon;
 pub(crate) enum JpegColorSpace {
     /// `JCS_GRAYSCALE`: JFIF APP0, component ID 1, tables 0.
     Grayscale,
-    /// `JCS_UNKNOWN`: no APP marker, component IDs 0.., tables 0.
+    /// `JCS_UNKNOWN`: no APP marker, component IDs 0.., tables 0. The encoders
+    /// reject every photometric interpretation that would reach it.
     Unknown,
     /// `JCS_RGB`: Adobe APP14, component IDs 'R'/'G'/'B', tables 0.
     Rgb,
@@ -33,14 +34,18 @@ pub(crate) enum JpegColorSpace {
 }
 
 impl JpegColorSpace {
-    /// fo-dicom `JpegCodec.getJpegColorSpace` (non-turbo path).
+    /// fo-dicom `JpegCodec.getPixelFormat`, which selects what the native
+    /// encoder receives.
+    ///
+    /// TurboJPEG codes a PALETTE COLOR index plane as one grayscale component
+    /// (the LUT stays in the dataset), so the reference writes the grayscale
+    /// JFIF APP0 and component ID 1 there as well.
     pub(crate) fn from_photometric(photometric: PhotometricInterpretation) -> Self {
         match photometric {
             PhotometricInterpretation::Rgb => Self::Rgb,
-            PhotometricInterpretation::Monochrome1 | PhotometricInterpretation::Monochrome2 => {
-                Self::Grayscale
-            }
-            PhotometricInterpretation::PaletteColor => Self::Unknown,
+            PhotometricInterpretation::Monochrome1
+            | PhotometricInterpretation::Monochrome2
+            | PhotometricInterpretation::PaletteColor => Self::Grayscale,
             PhotometricInterpretation::YbrFull
             | PhotometricInterpretation::YbrFull422
             | PhotometricInterpretation::YbrPartial422 => Self::Ycbcr,
