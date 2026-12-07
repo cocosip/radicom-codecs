@@ -11,7 +11,7 @@ use corpus::Result;
 use radicom::io::file::DicomFile;
 use radicom::model::dataset::Dataset;
 use radicom::model::transfer_syntax::syntaxes;
-use radicom::pixel::codec::{CodecParams, CodecRegistry, JpegParams};
+use radicom::pixel::codec::CodecRegistry;
 use radicom::pixel::{PixelData, PixelDataRef};
 use radicom_codecs_tool::{params_for, select_formats, unsupported_reason, TargetFormat};
 
@@ -157,13 +157,7 @@ fn measure_frame(
     }
     let src = PixelDataRef::from_dataset(source)?;
     let codec = radicom_codecs::codec_registry().get_codec(&target.syntax)?;
-    let params = match target.suffix {
-        "jpeg_lossless_14" => CodecParams::Jpeg(JpegParams {
-            predictor: 2,
-            ..Default::default()
-        }),
-        _ => params_for(target).unwrap_or_else(|| codec.default_params()),
-    };
+    let params = params_for(target).unwrap_or_else(|| codec.default_params());
     let mut template = source.clone();
     template.remove(&radicom::model::tag::Tag::PIXEL_DATA);
     template.remove(&radicom::model::tag::Tag::NUMBER_OF_FRAMES);

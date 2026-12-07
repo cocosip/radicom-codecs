@@ -190,9 +190,12 @@ static size_t jpeg(const Frame& f, unsigned syntax, bool encode,
         const auto subsampling = f.samples == 1 ? TJSAMP_GRAY : syntax >= 57 ? TJSAMP_444 : TJSAMP_422;
         if (capacity < Tj3JpegBufferSize(f.width, f.height, subsampling)) return 0;
         size_t length = capacity;
+        // Predictor 1 matches the Rust codec default and the fo-dicom managed
+        // default (DicomJpegParams.Predictor), so both sides encode the same
+        // codestream. SV1 requires it; Process 14 accepts 1..=7.
         if (EncodeFrame(handle.get(), input, f.width, f.height, format, f.stored,
             syntax == 50 ? 0 : syntax == 51 ? 1 : 4, 90, subsampling,
-            syntax == 57 ? 2 : 1, output, &length, &color) != 0) return 0;
+            1, output, &length, &color) != 0) return 0;
         return length <= capacity ? length : 0;
     }
     int width = 0, height = 0, precision = 0;
