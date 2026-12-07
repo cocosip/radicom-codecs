@@ -251,11 +251,36 @@ fn convert_rgb(samples: &mut [u16], precision: u8) {
     }
 }
 
-pub(crate) fn ybr_to_rgb(samples: &mut [u16], precision: u8) {
+pub(crate) fn ybr_to_rgb<T: DecodedSample + Into<u16>>(samples: &mut [T], precision: u8) {
     let max = (1 << precision) - 1;
     let center = 1 << (precision - 1);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if crate::simd_available() {
+        // SAFETY: the detected feature enables the eight-pixel lane kernel.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            ybr_to_rgb_avx2(samples, center, max);
+        }
+        #[cfg(target_arch = "aarch64")]
+        neon::ybr_to_rgb_neon(samples, center, max);
+        return;
+    }
+    ybr_to_rgb_scalar(samples, center, max);
+}
+
+/// The scalar reference of the colour conversion, also used for vector tails.
+fn ybr_to_rgb_scalar<T: DecodedSample + Into<u16>>(samples: &mut [T], center: i32, max: i32) {
     for pixel in samples.as_chunks_mut::<3>().0 {
-        *pixel = rgb_pixel(pixel[0], pixel[1], pixel[2], center, max);
+        let rgb = rgb_pixel(
+            pixel[0].into(),
+            pixel[1].into(),
+            pixel[2].into(),
+            center,
+            max,
+        );
+        for (sample, value) in pixel.iter_mut().zip(rgb) {
+            *sample = T::from_word(value);
+        }
     }
 }
 
@@ -357,10 +382,7 @@ unsafe fn ybr422_to_rgb_avx2<T: DecodedSample + Into<u16>>(
         let three_times = _mm_add_epi16(values, _mm_slli_epi16::<1>(values));
         _mm_srli_epi16::<2>(_mm_add_epi16(_mm_add_epi16(three_times, adjacent), bias))
     };
-    let center_vec = _mm_set1_epi16(center as i16);
-    let max_vec = _mm_set1_epi16(max as i16);
-    let add = _mm_add_epi16;
-    let sub = _mm_sub_epi16;
+    let convert = |y, cb, cr| unsafe { ybr_to_rgb_lanes(y, cb, cr, center, max) };
     for row in samples.chunks_exact_mut(width * 3) {
         let mut previous = (row[1].into(), row[2].into());
         let mut offset = 0;
@@ -378,42 +400,9 @@ unsafe fn ybr422_to_rgb_avx2<T: DecodedSample + Into<u16>>(
                 let block = row.as_mut_ptr().add(offset);
                 let input = std::array::from_fn(|i| T::load_row(block.add(i * 8)));
                 let y = shuffle_rgb(input, &MASKS.0[0]);
-                let cb = sub(
-                    interpolate(shuffle_rgb(input, &MASKS.0[1]), previous.0, cb_next),
-                    center_vec,
-                );
-                let cr = sub(
-                    interpolate(shuffle_rgb(input, &MASKS.0[2]), previous.1, cr_next),
-                    center_vec,
-                );
-                // Separate whole multiples of 65536 so the fixed-point
-                // products can use signed 16-bit coefficients.
-                let red_factor = _mm_set1_epi16((91881i32 - 65536) as i16);
-                let red_round = _mm_srli_epi16::<15>(_mm_mullo_epi16(cr, red_factor));
-                let red = add(cr, add(_mm_mulhi_epi16(cr, red_factor), red_round));
-                let blue = add(
-                    _mm_slli_epi16::<1>(cb),
-                    _mm_mulhrs_epi16(cb, _mm_set1_epi16(((116130i32 - 2 * 65536) / 2) as i16)),
-                );
-                let green_factors =
-                    _mm_setr_epi16(-22554, 18734, -22554, 18734, -22554, 18734, -22554, 18734);
-                let green_half = |pairs| {
-                    _mm_srai_epi32::<16>(_mm_add_epi32(
-                        _mm_madd_epi16(pairs, green_factors),
-                        _mm_set1_epi32(32768),
-                    ))
-                };
-                let green = sub(
-                    _mm_packs_epi32(
-                        green_half(_mm_unpacklo_epi16(cb, cr)),
-                        green_half(_mm_unpackhi_epi16(cb, cr)),
-                    ),
-                    cr,
-                );
-                let deltas = [red, green, blue];
-                let channels = deltas.map(|delta| {
-                    _mm_max_epi16(_mm_min_epi16(add(y, delta), max_vec), _mm_setzero_si128())
-                });
+                let cb = interpolate(shuffle_rgb(input, &MASKS.0[1]), previous.0, cb_next);
+                let cr = interpolate(shuffle_rgb(input, &MASKS.0[2]), previous.1, cr_next);
+                let channels = convert(y, cb, cr);
                 for (i, masks) in MASKS.1.iter().enumerate() {
                     T::store_row(block.add(i * 8), shuffle_rgb(channels, masks));
                 }
@@ -423,6 +412,83 @@ unsafe fn ybr422_to_rgb_avx2<T: DecodedSample + Into<u16>>(
         }
         convert_422_tail(&mut row[offset..], Some(previous), center, max);
     }
+}
+
+/// Eight YCbCr pixels in 16-bit lanes to eight RGB pixels, the fixed-point
+/// arithmetic of `rgb_pixel` widened to a whole register.
+///
+/// # Safety
+/// The caller must have detected AVX2.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn ybr_to_rgb_lanes(
+    y: std::arch::x86_64::__m128i,
+    cb: std::arch::x86_64::__m128i,
+    cr: std::arch::x86_64::__m128i,
+    center: i32,
+    max: i32,
+) -> [std::arch::x86_64::__m128i; 3] {
+    use std::arch::x86_64::*;
+    let center_vec = _mm_set1_epi16(center as i16);
+    let max_vec = _mm_set1_epi16(max as i16);
+    let add = _mm_add_epi16;
+    let sub = _mm_sub_epi16;
+    let cb = sub(cb, center_vec);
+    let cr = sub(cr, center_vec);
+    // Separate whole multiples of 65536 so the fixed-point products can use
+    // signed 16-bit coefficients.
+    let red_factor = _mm_set1_epi16((91881i32 - 65536) as i16);
+    let red_round = _mm_srli_epi16::<15>(_mm_mullo_epi16(cr, red_factor));
+    let red = add(cr, add(_mm_mulhi_epi16(cr, red_factor), red_round));
+    let blue = add(
+        _mm_slli_epi16::<1>(cb),
+        _mm_mulhrs_epi16(cb, _mm_set1_epi16(((116130i32 - 2 * 65536) / 2) as i16)),
+    );
+    let green_factors = _mm_setr_epi16(-22554, 18734, -22554, 18734, -22554, 18734, -22554, 18734);
+    let green_half = |pairs| {
+        _mm_srai_epi32::<16>(_mm_add_epi32(
+            _mm_madd_epi16(pairs, green_factors),
+            _mm_set1_epi32(32768),
+        ))
+    };
+    let green = sub(
+        _mm_packs_epi32(
+            green_half(_mm_unpacklo_epi16(cb, cr)),
+            green_half(_mm_unpackhi_epi16(cb, cr)),
+        ),
+        cr,
+    );
+    [red, green, blue]
+        .map(|delta| _mm_max_epi16(_mm_min_epi16(add(y, delta), max_vec), _mm_setzero_si128()))
+}
+
+/// 4:4:4 YCbCr -> RGB: the same lane kernel as the 4:2:2 path without the
+/// chroma interpolation, so no upsampling work is done.
+///
+/// # Safety
+/// The caller must have detected AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn ybr_to_rgb_avx2<T: DecodedSample + Into<u16>>(samples: &mut [T], center: i32, max: i32) {
+    const MASKS: (ShuffleMasks, ShuffleMasks) = rgb_shuffle_masks();
+    let mut offset = 0;
+    while offset + 24 <= samples.len() {
+        // SAFETY: the loop bounds leave room for three whole registers.
+        unsafe {
+            let block = samples.as_mut_ptr().add(offset);
+            let input = std::array::from_fn(|i| T::load_row(block.add(i * 8)));
+            let y = shuffle_rgb(input, &MASKS.0[0]);
+            let cb = shuffle_rgb(input, &MASKS.0[1]);
+            let cr = shuffle_rgb(input, &MASKS.0[2]);
+            let channels = ybr_to_rgb_lanes(y, cb, cr, center, max);
+            for (i, masks) in MASKS.1.iter().enumerate() {
+                T::store_row(block.add(i * 8), shuffle_rgb(channels, masks));
+            }
+        }
+        offset += 24;
+    }
+    ybr_to_rgb_scalar(&mut samples[offset..], center, max);
 }
 
 #[cfg(test)]
@@ -541,5 +607,26 @@ mod tests {
                 150, 179, 33, // mixed
             ]
         );
+    }
+
+    /// The vector paths of the 4:4:4 conversion must reproduce the scalar twin
+    /// bit for bit, including every tail length the eight-pixel kernel leaves.
+    #[test]
+    fn ybr_to_rgb_matches_the_scalar_kernel_on_every_tail() {
+        // Sequential JPEG decodes 8- and 12-bit precision only; wider samples
+        // do not fit the 16-bit lane coefficients.
+        for precision in [8u8, 12] {
+            let max = (1 << precision) - 1;
+            let center = 1 << (precision - 1);
+            for pixels in 1..30 {
+                let mut samples: Vec<u16> = (0..pixels * 3)
+                    .map(|i| ((i * 4051 + (i / 5) * 379) & max as usize) as u16)
+                    .collect();
+                let mut expected = samples.clone();
+                ybr_to_rgb_scalar(&mut expected, center, max);
+                ybr_to_rgb(&mut samples, precision);
+                assert_eq!(samples, expected, "precision={precision} pixels={pixels}");
+            }
+        }
     }
 }

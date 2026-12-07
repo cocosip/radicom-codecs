@@ -8,7 +8,10 @@
 
 use std::arch::aarch64::*;
 
-use super::{convert_422_tail, convert_rgb, rgb_shuffle_masks, DecodedSample, ShuffleMasks};
+use super::{
+    convert_422_tail, convert_rgb, rgb_shuffle_masks, ybr_to_rgb_scalar, DecodedSample,
+    ShuffleMasks,
+};
 
 /// Widen eight unsigned 16-bit lanes into two 32-bit halves.
 #[inline]
@@ -226,13 +229,9 @@ pub(super) fn ybr422_to_rgb_neon<T: DecodedSample + Into<u16>>(
     max: i32,
 ) {
     const MASKS: (ShuffleMasks, ShuffleMasks) = rgb_shuffle_masks();
-    let center_vec = unsafe { vdupq_n_u16(center as u16) };
-    let max_vec = unsafe { vdupq_n_s16(max as i16) };
     // Bias 1 for even pixels, 2 for odd ones, the same lane pattern as
     // `_mm_set1_epi32(0x0002_0001)`.
     let bias = unsafe { vld1q_u16([1u16, 2, 1, 2, 1, 2, 1, 2].as_ptr()) };
-    let red_factor = unsafe { vdupq_n_s16((91881i32 - 65536) as i16) };
-    let blue_factor = unsafe { vdupq_n_s16(((116130i32 - 2 * 65536) / 2) as i16) };
     for row in samples.chunks_exact_mut(width * 3) {
         let mut previous = (row[1].into(), row[2].into());
         let mut offset = 0;
@@ -255,44 +254,20 @@ pub(super) fn ybr422_to_rgb_neon<T: DecodedSample + Into<u16>>(
                     T::load_row_neon(block.add(8)),
                     T::load_row_neon(block.add(16)),
                 ];
-                let y = vreinterpretq_s16_u16(shuffle_rgb_neon(input, &MASKS.0[0]));
-                let cb = vreinterpretq_s16_u16(vsubq_u16(
-                    interpolate_422(
-                        shuffle_rgb_neon(input, &MASKS.0[1]),
-                        previous.0,
-                        cb_next,
-                        bias,
-                    ),
-                    center_vec,
-                ));
-                let cr = vreinterpretq_s16_u16(vsubq_u16(
-                    interpolate_422(
-                        shuffle_rgb_neon(input, &MASKS.0[2]),
-                        previous.1,
-                        cr_next,
-                        bias,
-                    ),
-                    center_vec,
-                ));
-                // Separate whole multiples of 65536 so the fixed-point products
-                // fit signed 16-bit coefficients.
-                let red_round = vshrq_n_u16::<15>(vreinterpretq_u16_s16(mullo_s16(cr, red_factor)));
-                let red = vaddq_s16(
-                    cr,
-                    vaddq_s16(mulhi_s16(cr, red_factor), vreinterpretq_s16_u16(red_round)),
+                let y = shuffle_rgb_neon(input, &MASKS.0[0]);
+                let cb = interpolate_422(
+                    shuffle_rgb_neon(input, &MASKS.0[1]),
+                    previous.0,
+                    cb_next,
+                    bias,
                 );
-                let blue = vaddq_s16(vshlq_n_s16::<1>(cb), vqrdmulhq_s16(cb, blue_factor));
-                let (cb_lo, cb_hi) = widen_i16x8(cb);
-                let (cr_lo, cr_hi) = widen_i16x8(cr);
-                let green = vsubq_s16(
-                    vcombine_s16(green_term(cb_lo, cr_lo), green_term(cb_hi, cr_hi)),
-                    cr,
+                let cr = interpolate_422(
+                    shuffle_rgb_neon(input, &MASKS.0[2]),
+                    previous.1,
+                    cr_next,
+                    bias,
                 );
-                let channels = [
-                    clamp_s16(vaddq_s16(y, red), max_vec),
-                    clamp_s16(vaddq_s16(y, green), max_vec),
-                    clamp_s16(vaddq_s16(y, blue), max_vec),
-                ];
+                let channels = ybr_to_rgb_lanes_neon(y, cb, cr, center, max);
                 for (i, masks) in MASKS.1.iter().enumerate() {
                     T::store_row_neon(block.add(i * 8), shuffle_rgb_neon(channels, masks));
                 }
@@ -302,6 +277,79 @@ pub(super) fn ybr422_to_rgb_neon<T: DecodedSample + Into<u16>>(
         }
         convert_422_tail(&mut row[offset..], Some(previous), center, max);
     }
+}
+
+/// Eight YCbCr pixels in 16-bit lanes to eight RGB pixels, the fixed-point
+/// arithmetic of `rgb_pixel` widened to a whole register.
+pub(super) unsafe fn ybr_to_rgb_lanes_neon(
+    y: uint16x8_t,
+    cb: uint16x8_t,
+    cr: uint16x8_t,
+    center: i32,
+    max: i32,
+) -> [uint16x8_t; 3] {
+    unsafe {
+        let center_vec = vdupq_n_u16(center as u16);
+        let max_vec = vdupq_n_s16(max as i16);
+        let red_factor = vdupq_n_s16((91881i32 - 65536) as i16);
+        let blue_factor = vdupq_n_s16(((116130i32 - 2 * 65536) / 2) as i16);
+        let cb = vreinterpretq_s16_u16(vsubq_u16(cb, center_vec));
+        let cr = vreinterpretq_s16_u16(vsubq_u16(cr, center_vec));
+        // Separate whole multiples of 65536 so the fixed-point products fit
+        // signed 16-bit coefficients.
+        let red_round = vshrq_n_u16::<15>(vreinterpretq_u16_s16(mullo_s16(cr, red_factor)));
+        let red = vaddq_s16(
+            cr,
+            vaddq_s16(mulhi_s16(cr, red_factor), vreinterpretq_s16_u16(red_round)),
+        );
+        let blue = vaddq_s16(vshlq_n_s16::<1>(cb), vqrdmulhq_s16(cb, blue_factor));
+        let (cb_lo, cb_hi) = widen_i16x8(cb);
+        let (cr_lo, cr_hi) = widen_i16x8(cr);
+        let green = vsubq_s16(
+            vcombine_s16(green_term(cb_lo, cr_lo), green_term(cb_hi, cr_hi)),
+            cr,
+        );
+        let y = vreinterpretq_s16_u16(y);
+        [
+            clamp_s16(vaddq_s16(y, red), max_vec),
+            clamp_s16(vaddq_s16(y, green), max_vec),
+            clamp_s16(vaddq_s16(y, blue), max_vec),
+        ]
+    }
+}
+
+/// 4:4:4 YCbCr -> RGB: the same lane kernel as the 4:2:2 path without the
+/// chroma interpolation.
+pub(super) fn ybr_to_rgb_neon<T: DecodedSample + Into<u16>>(
+    samples: &mut [T],
+    center: i32,
+    max: i32,
+) {
+    const MASKS: (ShuffleMasks, ShuffleMasks) = rgb_shuffle_masks();
+    let mut offset = 0;
+    while offset + 24 <= samples.len() {
+        // SAFETY: the loop bounds leave room for three whole registers.
+        unsafe {
+            let block = samples.as_mut_ptr().add(offset);
+            let input = [
+                T::load_row_neon(block),
+                T::load_row_neon(block.add(8)),
+                T::load_row_neon(block.add(16)),
+            ];
+            let channels = ybr_to_rgb_lanes_neon(
+                shuffle_rgb_neon(input, &MASKS.0[0]),
+                shuffle_rgb_neon(input, &MASKS.0[1]),
+                shuffle_rgb_neon(input, &MASKS.0[2]),
+                center,
+                max,
+            );
+            for (i, masks) in MASKS.1.iter().enumerate() {
+                T::store_row_neon(block.add(i * 8), shuffle_rgb_neon(channels, masks));
+            }
+        }
+        offset += 24;
+    }
+    ybr_to_rgb_scalar(&mut samples[offset..], center, max);
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]

@@ -924,20 +924,10 @@ impl SequentialFrame {
             super::color::ybr422_to_rgb(&mut samples, header.width, 8);
             return Ok(samples);
         }
-        let mut frame = Self {
-            width: header.width,
-            height: header.height,
-            precision: header.precision,
-            components: header.components,
-            samples: samples.into_iter().map(u16::from).collect(),
-            sampling: header.sampling,
-        };
-        frame.convert_to_rgb();
-        Ok(frame
-            .samples
-            .into_iter()
-            .map(|sample| sample as u8)
-            .collect())
+        // 4:4:4 needs no upsampling, so convert the byte samples in place
+        // instead of widening the whole frame to u16 and narrowing it back.
+        super::color::ybr_to_rgb(&mut samples, 8);
+        Ok(samples)
     }
 
     fn decode_samples<T: DecodedSample>(
@@ -1160,6 +1150,11 @@ pub(crate) fn fancy_upsample(
         return;
     }
     let (hmax, vmax) = max_sampling(sampling, components);
+    // 4:4:4 needs no interpolation at all: every component is already at full
+    // resolution, so this is the common case for the whole frame.
+    if hmax == 1 && vmax == 1 {
+        return;
+    }
     let stride = usize::from(components);
     let max = (1u32 << precision) - 1;
     let mut plane = Vec::new();
