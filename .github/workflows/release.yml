@@ -36,12 +36,12 @@ jobs:
       - name: Tag and crate set must match the workspace version
         run: |
           tag="${RELEASE_TAG#v}"
-          cargo metadata --format-version 1 --no-deps > meta.json
-          python3 - "$tag" <<'PY'
+          cargo metadata --format-version 1 --no-deps > "$RUNNER_TEMP/meta.json"
+          python3 - "$tag" "$RUNNER_TEMP/meta.json" <<'PY'
           import json, sys
 
           tag = sys.argv[1]
-          packages = json.load(open("meta.json"))["packages"]
+          packages = json.load(open(sys.argv[2]))["packages"]
           publishable = {p["name"]: p["version"] for p in packages if p.get("publish") is None}
           expected = {
               "radicom-codecs",
