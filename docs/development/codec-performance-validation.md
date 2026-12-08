@@ -506,6 +506,32 @@ cargo build --release -p radicom-codecs-tool --target-dir target
 
 The first command builds the comparison binary; the second builds `radicom-compress`, which writes encoded DICOM datasets for the explicit byte checks below.
 
+#### Extract Pixel Data from the fixtures
+
+The fixture files themselves are produced by the `extract` command from `selection.json`; see [Regenerate the Corpus](../../benchmarks/README.md#regenerate-the-corpus). This section covers the per-run extraction that feeds the codecs.
+
+The fixtures are DICOM Part 10 files, so the benchmark extracts Pixel Data itself with the Rust `radicom` crate; no external DICOM tool or pre-extracted raw corpus is involved. `corpus::load` opens every `.dcm`, rejects a partial file, and resolves the pixel module through `PixelDataRef::from_dataset`. `corpus::single_frame` then puts the same frame bytes in a single-frame dataset for the Rust codec and sends the raw payload to the native executable. This extraction runs in memory on every run; the raw frame manifest described above is for external harnesses, not for this benchmark.
+
+For one frame, `frame` writes the frame payload and prints its layout as `WIDTH HEIGHT BITS_STORED BYTES_PER_SAMPLE SAMPLES SIGNED RGB`:
+
+```powershell
+target/release/radicom-codec-benchmarks.exe frame benchmarks/fixtures/mono8-tiny.dcm 0 raw.bin
+# 32 32 8 1 1 0 0
+$shape = 32,32,8,1,1,0,0
+```
+
+What the payload contains depends on the fixture:
+
+- A native fixture writes its stored Pixel Data bytes. `extract` already swapped 16-bit big-endian source words once, so the native fixtures are little endian.
+- An encapsulated fixture such as `ref-j2k90.dcm` writes the stored codestream for that frame, which is what the decoders receive. To write decoded samples instead, decode it through the registered Rust codec:
+
+  ```powershell
+  target/release/radicom-codec-benchmarks.exe frame-run `
+      benchmarks/fixtures/ref-j2k90.dcm 0 j2k_lossless decode 1 decoded.bin
+  ```
+
+The native executable receives the payload and `$shape`; the Rust codec receives the same payload in a dataset that carries the same pixel module. `frame_shape` rejects layouts the native adapter cannot represent: a native multi-sample frame must be interleaved `RGB` with `Planar Configuration` 0, and `High Bit + 1` must equal `Bits Stored`, so samples are right aligned. The per-run extraction does not repack bits, reorder planes, or convert colour; each codec performs the conversions its settings require, and `verify` fails on a fixture whose Pixel Data cannot be resolved.
+
 Run the Rust-only pass first. It covers RLE, for which the reference library has no C/C++ codec, and validates every lossless round trip before timing:
 
 ```powershell
@@ -534,6 +560,22 @@ Both implementations run in one worker process and are invoked synchronously per
 | `rust_matches_source`, `native_matches_source` | Decode only: each decoder recovered the original native frame. `-` when no source frame exists, such as a pre-encoded fixture. |
 
 The command exits nonzero only when no case ran or a codec call failed. A byte difference appears in its row and is a failed case even though the process completes.
+
+#### Encoder and decoder settings
+
+The Rust codec defaults are the source of truth: `params_for` in `radicom-codecs-tool` overrides them for JPEG 2000, and `Codec::default_params` supplies the rest. The native runner mirrors those values so a byte difference measures the codec rather than a configuration difference. Decoding has no encoder setting to align; the only decode-side choice is colour conversion, described below.
+
+| Syntax | Effective encoding setting | Rust | `native.cpp` |
+| --- | --- | --- | --- |
+| JPEG Process 1, Process 2/4 | Quality 90, 4:2:2 colour, RGB input converted to YCbCr, predictor 1, no restart interval | `JpegProcess1Codec`/`JpegProcess2_4Codec::default_params`: `JpegParams` quality 90 and `SampleFactor::Half` | `EncodeFrame` with mode 0/1, quality 90 and `TJSAMP_422` for RGB; the wrapper selects `TJCS_YCbCr` |
+| JPEG Process 14, SV1 | Predictor 1, zero point transform, 4:4:4 colour | `JpegParams::default` (predictor 1); SV1 rejects any other value | `EncodeFrame` with mode 4, predictor 1 and `TJSAMP_444` for RGB |
+| JPEG-LS | NEAR 0 (`.80`) or 3 (`.81`), sample interleaving for three components, no colour transform, no restart interval | `JpegLsParams::default`; `JpegLsNearLosslessCodec` sets NEAR 3 | `Charls_jpegls_encoder_set_near_lossless(0 or 3)` and `set_interleave_mode(2)` for three components |
+| JPEG 2000 | Rate 20 (`.90`) or 16 (`.91`); default levels 1280..5 above the rate, then `rate * BitsStored / BitsAllocated`, plus a final 0 layer for `.90`; MCT for three components; 5 decompositions; 64x64 code blocks; LRCP; one tile | `params_for` (`J2kParams`), the `operate` rate list, `DEFAULT_LEVELS = 5` and `DEFAULT_CODE_BLOCK = 64` | `openjpeg`: the same rate list, `tcp_mct = rgb`, `irreversible = syntax == 91`, and OpenJPEG defaults for 6 resolution levels, 64x64 blocks and LRCP |
+| HTJ2K | 5 decompositions; 64x64 blocks; TLM; RPCL; MCT for three components; reversible for `.201`/`.202` and irreversible for `.203`; OpenJPH default quantization for lossy | `ht_params` (`employ_color_transform`, `insert_tlm_markers`, progression) and `HtJ2kParams` defaults; quality 0 selects `create_openjph_steps(..., -1.0)` | `InvokeHTJ2KEncodeFrame` with progression `2` for `.202` and `-1` (OpenJPH default, RPCL) otherwise, `isReversible`, `isUsingColorTransform = rgb`, and storage width separate from precision |
+
+On decode, both sides produce the layout in `$shape`. Rust applies the dataset's Photometric Interpretation; for sequential JPEG, `convert_colorspace_to_rgb` turns YBR_FULL and YBR_FULL_422 into RGB, which is what the native JPEG wrapper requests for three components. JPEG 2000 and HTJ2K decoders undo MCT and return RGB.
+
+`compare` checks the table: an encode row must be byte-identical and both decoders must return the same pixels for a decode row. A `false` in `bytes_equal` is a failed case even though the process exits zero, and it points at a changed codec or a setting that drifted rather than at the harness.
 
 #### Compare encoded bytes and decoded pixels explicitly
 
