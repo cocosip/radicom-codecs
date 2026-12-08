@@ -1,0 +1,115 @@
+# Changelog
+
+## [0.4.1] - 2026-12-08
+
+### Added
+
+- AArch64 NEON backends for the vector kernels: the JPEG colour conversion and the JPEG 2000 wavelet,
+  HTJ2K and RGB8 packing paths, each bit-exact against the scalar implementation it accelerates.
+- Batch Rust and native codec comparisons in `radicom-bench`, so one run measures every Rust codec
+  against its reference encoder per transfer syntax.
+
+### Changed
+
+- Updated `radicom` to 0.4.1, which resolves `radicom-dict` to 0.4.1. The codec contract, parameter
+  types and transfer-syntax constants are unchanged, so no codec code changed.
+- The workspace release version and the five internal `radicom-codecs*` pins to 0.4.1.
+- CI runs the workspace suite on an AArch64 runner and cross-checks the MSRV build for
+  `aarch64-unknown-linux-gnu`, so the NEON kernels are executed there instead of only being
+  type-checked from an x86 host.
+
+### Fixed
+
+- `radicom-compress` classifies RLE and JPEG-LS subsampled layouts as unsupported instead of
+  attempting the conversion.
+- The NEON RGB8 packing tail compares against the shifted sample range, so the last samples of a row
+  pack identically to the scalar path.
+- `radicom-bench` uses the JPEG lossless codec's predictor and the reference encoders' own settings,
+  so the published comparison measures the codecs rather than harness defaults.
+
+## [0.4.0] - 2026-12-02
+
+### Added
+
+- AVX2 kernels for the JPEG 2000 cleanup pass and wavelet lifting.
+- Per-syntax compression-speed benchmarks in `radicom-compress`, and a configurable HTJ2K codestream
+  comment (`RADICOM_HTJ2K_COM`) for byte-exact reference comparisons.
+
+### Changed
+
+- Encoding and decoding no longer rebuild their working storage per frame: JPEG 2000 reuses pooled
+  scratch planes and Tier-1 and wavelet workspaces, HTJ2K reconstructs detail bands straight into
+  wavelet rows, and Tier-1 stripe flags are packed.
+- The sequential JPEG, JPEG lossless and JPEG-LS frame coders take faster paths while lossless output
+  stays byte-identical to the reference encoders.
+- Updated `radicom` to 0.4.0, with the workspace release version and pins.
+- The validation workflow is consolidated and the Windows x64 benchmark results are refreshed.
+
+### Fixed
+
+- JPEG-LS near-lossless and sampling edge cases.
+
+## [0.3.1] - 2026-11-19
+
+### Changed
+
+- Updated `radicom` to 0.3.1, with the workspace release version and pins. No codec code changed.
+
+## [0.3.0] - 2026-11-19
+
+### Changed
+
+- The native `YBR_FULL_422` frame size follows `Rows * Columns * 2` (PS3.3 C.7.6.3.1.2 Note 2) with no
+  column rounding, so an odd column count is rejected with a managed error instead of being written
+  with padded rows.
+- Updated `radicom` to 0.3.0, with the workspace release version and pins.
+
+### Fixed
+
+- The JPEG 2000 tag tree iterates the stored resolution-level widths instead of indexing them, so a
+  decomposition count larger than the level table cannot read out of bounds.
+
+## [0.2.0] - 2026-11-09
+
+### Changed
+
+- Updated `radicom` to 0.2.0, with the workspace release version and pins, and aligned the
+  documentation with the new core.
+- Added `AGENTS.md` with the repository structure, build, test and commit conventions.
+
+## [0.1.2] - 2026-11-05
+
+### Added
+
+- `radicom-compress` classifies unsupported targets and matches the reference encoder parameters.
+
+### Fixed
+
+- Sequential JPEG writes per-image optimal Huffman tables, matching libjpeg output sizes.
+- JPEG-LS accepts PALETTE COLOR and signed RGB samples like CharLS.
+- JPEG 2000 reaches the requested rate, and reversible HTJ2K coding is corrected.
+- Compressed Pixel Data matches `fo-dicom.Codecs` byte for byte, and the codecs no longer rewrite the
+  Pixel Data VR after appending frames.
+
+## [0.1.0] - 2026-11-04
+
+### Added
+
+- Pure Rust codecs for the twelve transfer syntaxes: RLE Lossless, classic JPEG (Process 1, Process
+  2 and 4, Lossless 14 and Lossless 14 SV1), JPEG-LS (lossless and near-lossless), JPEG 2000
+  (lossless and lossy) and HTJ2K (lossless, lossless RPCL and lossy).
+- The `radicom-codecs` facade with one-call registration into `radicom`'s process-wide codec
+  registry, and the four family crates it re-exports.
+- The `radicom-compress` CLI for writing compressed DICOM copies, installable from the repository.
+- Tag-driven CI and crates.io release workflows, plus design documents for every codec family.
+
+### Changed
+
+- The workspace consumes the published `radicom` crate pinned to the matching core version;
+  `radicom-codecs-tool` is `publish = false`.
+
+### Fixed
+
+- Untrusted DICOM input is rejected with managed errors: stricter marker validation, precision
+  limits, and the findings of the 2026-11-03 codec review. Sequential JPEG `.51` output and the
+  JPEG 2000 lossy paths were aligned with the reference encoders.

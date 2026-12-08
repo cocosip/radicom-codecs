@@ -273,9 +273,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "radicom"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dac5624c0a1b5b551f0a06fb5aa34f967c4cb8cd44288bd4430476586a504b1"
+checksum = "31ca957dc55062e00405165cd309f17097928c498b29459087834ee5ecd53636"
 dependencies = [
  "bytes",
  "chrono",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "radicom-codecs"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "radicom",
  "radicom-codecs-jpeg",
@@ -302,35 +302,35 @@ dependencies = [
 
 [[package]]
 name = "radicom-codecs-jpeg"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "radicom",
 ]
 
 [[package]]
 name = "radicom-codecs-jpeg-ls"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "radicom",
 ]
 
 [[package]]
 name = "radicom-codecs-jpeg2000"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "radicom",
 ]
 
 [[package]]
 name = "radicom-codecs-rle"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "radicom",
 ]
 
 [[package]]
 name = "radicom-codecs-tool"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "radicom",
  "radicom-codecs",
@@ -338,9 +338,9 @@ dependencies = [
 
 [[package]]
 name = "radicom-dict"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "445172b62c35071ec7cb46d3783de4993b74f793c0854b481b11ce322e49475f"
+checksum = "cef494c3b18dbe679b5e1095015c32bfba184bb2a3393236e00038d070047a34"
 
 [[package]]
 name = "rustversion"

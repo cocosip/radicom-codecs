@@ -46,7 +46,7 @@ The implementation depends on the published `radicom` crate from crates.io:
 
 ```toml
 [dependencies]
-radicom = "0.4.0"
+radicom = "0.4.1"
 ```
 
 It must not use a local path dependency, so CI and consumers build exactly the
@@ -112,7 +112,7 @@ the following standard transfer syntax constants used by codec registration:
 - `HTJ2K_LOSSLESS_RPCL`
 - `HTJ2K_LOSSY`
 
-The released `radicom 0.4.0` transfer-syntax table is reconciled with its
+The released `radicom 0.4.1` transfer-syntax table is reconciled with its
 generated UID dictionary, the DICOM transfer syntax definitions, and fo-dicom:
 HTJ2K uses `.201`, `.202`, and `.203`. The codec project must assert those values
 and must not silently register under a different UID.
@@ -333,6 +333,17 @@ changed. The dependency update is `radicom 0.4.0`, which resolves its companion
 and the global registry belong to one core version. External reference matrices
 quoted in the family documents are historical evidence and have not been re-run
 for this upgrade.
+
+For the `radicom 0.4.1` dependency upgrade, the Windows workspace suite passes
+521 tests, along with fmt, Clippy (default and all features), rustdoc, the
+Rust 1.89 all-features check, the AArch64 all-targets check, and the
+packaged-metadata check for the five published crates. The codec contract,
+parameter types, and transfer-syntax constants are unchanged between
+`radicom 0.4.0` and `0.4.1`, so no codec code changed. The dependency update is
+`radicom 0.4.1`, which resolves its companion `radicom-dict` to `0.4.1`; both
+core versions cannot be mixed because codec types and the global registry belong
+to one core version. External reference matrices quoted in the family documents
+are historical evidence and have not been re-run for this upgrade.
 
 Acceptance rules are:
 

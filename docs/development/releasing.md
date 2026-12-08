@@ -21,13 +21,13 @@ utility and is `publish = false`: it is installed from the repository
 (`cargo install --path crates/radicom-codecs-tool`) and is never a crates.io
 release artifact.
 
-The workspace release version is `0.4.0`, including every internal dependency
-pin. It targets `radicom 0.4.0`; the previous `0.3.1` release used `radicom 0.3.1`.
-Consumers upgrading from `0.3` must also update their direct `radicom` dependency
-to `0.4.0` (or a newer `0.4` release) because core types and the global registry
-are versioned together. Publish this release with the `v0.4.0` tag after the
-checks below pass. Existing crate versions cannot be overwritten, and the
-publish job skips versions that already exist.
+The workspace release version is `0.4.1`, including every internal dependency
+pin. It targets `radicom 0.4.1`; the previous `0.4.0` release used `radicom 0.4.0`.
+Consumers upgrading from an earlier release must also update their direct
+`radicom` dependency to `0.4.1` (or a newer `0.4` release) because core types and
+the global registry are versioned together. Publish this release with the
+`v0.4.1` tag after the checks below pass. Existing crate versions cannot be
+overwritten, and the publish job skips versions that already exist.
 
 ## Prerequisites
 
@@ -55,6 +55,11 @@ one stale makes `cargo build` fail before publish:
 4. Update installation examples and compatibility notes in `README.md` and the
    design/development docs. Consumers must use the same core version as the
    codecs because codec types and the global registry belong to that version.
+5. Add a `## [X.Y.Z] - YYYY-MM-DD` section at the top of `CHANGELOG.md`, using the
+   `### Added`, `### Changed` and `### Fixed` headings the release touched. The
+   GitHub release notes are generated from the commit range, so the changelog is
+   the durable record of what users can observe; state a dependency bump there
+   even when no code changed.
 
 ## Local pre-flight
 
