@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-09
+
 ### Changed
 
 - JPEG 2000 and HTJ2K encode unsigned PALETTE COLOR datasets to the lossy syntaxes (`.91`,
@@ -14,6 +16,11 @@
   8-bit 1100x852 frame. Quality 20 reaches roughly 10:1 there with a mean absolute error
   under 2. Pass `quality = 0` for byte parity with the OpenJPH reference; the benchmark
   harness pins that value so its codestream comparison is unaffected.
+- Updated `radicom` to 0.4.2, which resolves `radicom-dict` to 0.4.2. The codec contract,
+  parameter types and transfer-syntax constants are unchanged, so no codec code changed; the
+  removed `0.4.2` items (`anonymize` feature, `render::reverse_bits`, `render::pixel_converter`,
+  `BitDepth::next_power_of_two`) were unused here.
+- The workspace release version and the five internal `radicom-codecs*` pins to 0.4.2.
 
 ## [0.4.1] - 2026-12-08
 
