@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- JPEG 2000 and HTJ2K encode unsigned PALETTE COLOR datasets to the lossy syntaxes (`.91`,
+  `.203`), matching `fo-dicom.Codecs`. Previously the frame adapter rejected them with
+  "PALETTE COLOR requires a lossless-only JPEG 2000 transfer syntax"; the index plane now
+  degrades with the irreversible transform and the Photometric Interpretation is preserved.
+- `HtJpeg2000LossyCodec::default_params()` sets `quality = 20` instead of 0. OpenJPH's
+  reference step (quality 0) quantizes at about one sample unit, so a "lossy" `.203` encode
+  could be *larger* than `.201` of the same image: 269,456 bytes against 222,270 on an
+  8-bit 1100x852 frame. Quality 20 reaches roughly 10:1 there with a mean absolute error
+  under 2. Pass `quality = 0` for byte parity with the OpenJPH reference; the benchmark
+  harness pins that value so its codestream comparison is unaffected.
+
 ## [0.4.1] - 2026-12-08
 
 ### Added

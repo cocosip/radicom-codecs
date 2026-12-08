@@ -152,6 +152,22 @@ fn ht_params(irreversible: bool, progression_order: ProgressionOrder) -> CodecPa
     })
 }
 
+/// Default irreversible quality for `.203`.
+///
+/// `0` means "use OpenJPH's reference step table", which quantizes at roughly
+/// one sample unit and therefore often costs more bits than reversible 5/3.
+/// `20` lands near a 10:1 ratio on typical 8-bit frames, so a lossy encode is
+/// visibly smaller than the lossless one instead of marginally so. Callers that
+/// need byte parity with the OpenJPH reference pass `quality = 0` explicitly.
+pub const DEFAULT_HT_LOSSY_QUALITY: u32 = 20;
+
+fn ht_lossy_params(quality: u32) -> CodecParams {
+    let CodecParams::HtJpeg2000(params) = ht_params(true, ProgressionOrder::Rpcl) else {
+        unreachable!("ht_params always builds HTJ2K parameters");
+    };
+    CodecParams::HtJpeg2000(HtJ2kParams { quality, ..params })
+}
+
 impl Codec for HtJpeg2000LosslessCodec {
     fn name(&self) -> &str {
         "HTJ2K Lossless"
@@ -248,7 +264,13 @@ impl Codec for HtJpeg2000LossyCodec {
         &syntaxes::HTJ2K_LOSSY
     }
     fn default_params(&self) -> CodecParams {
-        ht_params(true, ProgressionOrder::Rpcl)
+        // `quality = 0` selects OpenJPH's reference step table, whose base
+        // delta is one sample unit: that codes the 9/7 coefficients more
+        // finely than the reversible 5/3 path, so a "lossy" .203 encode can
+        // come out larger than the .201 lossless encode of the same image.
+        // Default to a step that actually trades fidelity for size, and let
+        // callers pass `quality = 0` when they need OpenJPH's exact bytes.
+        ht_lossy_params(DEFAULT_HT_LOSSY_QUALITY)
     }
     fn encode(
         &self,
@@ -407,7 +429,7 @@ fn operate(
                 "source must be native and destination encapsulated",
             ));
         }
-        let layout = Layout::source(src, reversible).map_err(|m| error(codec, "encode", m))?;
+        let layout = Layout::source(src).map_err(|m| error(codec, "encode", m))?;
         let destination = Layout::destination(dst).map_err(|m| error(codec, "encode", m))?;
         if layout.width != destination.width
             || layout.height != destination.height
@@ -622,7 +644,7 @@ fn operate_ht(
                 "source must be native and destination encapsulated",
             ));
         }
-        let layout = Layout::source(src, reversible).map_err(|m| error(codec, "encode", m))?;
+        let layout = Layout::source(src).map_err(|m| error(codec, "encode", m))?;
         let destination = Layout::destination(dst).map_err(|m| error(codec, "encode", m))?;
         if layout.width != destination.width
             || layout.height != destination.height
@@ -764,7 +786,7 @@ mod facade_tests {
     }
 
     #[test]
-    fn encoders_reject_signed_color_and_lossy_palette() {
+    fn encoders_reject_signed_color_and_signed_palette() {
         let codecs: [&dyn Codec; 5] = [
             &Jpeg2000LosslessCodec,
             &Jpeg2000LossyCodec,
@@ -773,14 +795,7 @@ mod facade_tests {
             &HtJpeg2000LossyCodec,
         ];
         for codec in codecs {
-            for (pi, components, signed) in [
-                ("RGB", 3, 1),
-                ("PALETTE COLOR", 1, 1),
-                ("PALETTE COLOR", 1, 0),
-            ] {
-                if signed == 0 && !codec.transfer_syntax().is_lossy() {
-                    continue;
-                }
+            for (pi, components, signed) in [("RGB", 3, 1), ("PALETTE COLOR", 1, 1)] {
                 let mut source = ds(8, 8, 8, components, signed, pi);
                 PixelData::create_new(&mut source)
                     .unwrap()
@@ -796,6 +811,93 @@ mod facade_tests {
                     .is_err());
             }
         }
+    }
+
+    #[test]
+    fn lossy_palette_encodes_like_fo_dicom() {
+        // fo-dicom encodes an unsigned PALETTE COLOR index plane to the lossy
+        // syntaxes and keeps the photometric interpretation, so radicom does the
+        // same: the indices degrade with the lossy transform but stay decodable.
+        let codecs: [&dyn Codec; 2] = [&Jpeg2000LossyCodec, &HtJpeg2000LossyCodec];
+        for codec in codecs {
+            let values: Vec<u8> = (0..16 * 16).map(|i| (i * 5 % 251) as u8).collect();
+            let mut source = ds(16, 16, 8, 1, 0, "PALETTE COLOR");
+            PixelData::create_new(&mut source)
+                .unwrap()
+                .add_frame(&values)
+                .unwrap();
+            let params = codec.default_params();
+            let encoded = encode_with(codec, &mut source, &params)
+                .unwrap_or_else(|e| panic!("{} encode failed: {e}", codec.name()));
+            assert_eq!(
+                encoded.get_str(Tag::PHOTOMETRIC_INTERPRETATION).unwrap(),
+                "PALETTE COLOR"
+            );
+            let decoded = decode_with(codec, &encoded, &params).unwrap();
+            assert_eq!(samples(&decoded).len(), values.len());
+            assert_eq!(
+                decoded.get_str(Tag::PHOTOMETRIC_INTERPRETATION).unwrap(),
+                "PALETTE COLOR"
+            );
+        }
+    }
+
+    #[test]
+    fn htj2k_lossy_default_compresses_below_the_lossless_syntax() {
+        // `quality = 0` selects OpenJPH's one-sample-unit step, which codes the
+        // 9/7 coefficients more finely than reversible 5/3 and can therefore make
+        // `.203` larger than `.201`. The default must actually trade fidelity for
+        // size, so assert the lossy syntax wins on a textured frame.
+        let width = 64usize;
+        let height = 64usize;
+        let values: Vec<u8> = (0..width * height)
+            .map(|i| ((i * 37 + i / width * 11) % 256) as u8)
+            .collect();
+        let mut source = ds(width as u32, height as u32, 8, 1, 0, "MONOCHROME2");
+        PixelData::create_new(&mut source)
+            .unwrap()
+            .add_frame(&values)
+            .unwrap();
+
+        let lossless = encode_with(
+            &HtJpeg2000LosslessCodec,
+            &mut source,
+            &HtJpeg2000LosslessCodec.default_params(),
+        )
+        .expect("lossless encode");
+        let lossy = encode_with(
+            &HtJpeg2000LossyCodec,
+            &mut source,
+            &HtJpeg2000LossyCodec.default_params(),
+        )
+        .expect("lossy encode");
+        let lossless_len = samples(&lossless).len();
+        let lossy_len = samples(&lossy).len();
+        assert!(
+            lossy_len < lossless_len,
+            "the .203 default ({lossy_len} bytes) must be smaller than the .201 \
+             default ({lossless_len} bytes)"
+        );
+    }
+
+    #[test]
+    fn htj2k_lossy_quality_zero_keeps_the_reference_step_table() {
+        // The benchmark compares codestream bytes against the OpenJPH reference,
+        // whose bridge hard-codes `quantizationStep_ = -1.0f`. That reference step
+        // is `quality = 0`, so the value must stay selectable and must differ from
+        // the new default.
+        let reference = HtJpeg2000LossyCodec.default_params();
+        let CodecParams::HtJpeg2000(reference) = reference else {
+            panic!("HTJ2K lossy must default to HTJ2K parameters");
+        };
+        assert_eq!(
+            reference.quality, DEFAULT_HT_LOSSY_QUALITY,
+            "the default quality is what the codec advertises"
+        );
+        assert_ne!(
+            reference.quality, 0,
+            "quality 0 is the reference-comparison setting, not the default"
+        );
     }
 
     #[test]

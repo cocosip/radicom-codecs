@@ -15,6 +15,34 @@ use radicom::pixel::codec::CodecRegistry;
 use radicom::pixel::{PixelData, PixelDataRef};
 use radicom_codecs_tool::{params_for, select_formats, unsupported_reason, TargetFormat};
 
+/// Encoder parameters for the byte-level comparison.
+///
+/// The C/C++ reference bridge hard-codes OpenJPH's default quantization step
+/// (`quantizationStep_ = -1.0f` in `HTJpeg2000EncodeStream`), which Rust spells
+/// `quality = 0`. The codec's own default is a mid-range quality so `.203`
+/// really compresses; pin `quality = 0` here so both sides still emit identical
+/// codestreams.
+fn comparison_params(target: &TargetFormat) -> Option<radicom::pixel::codec::CodecParams> {
+    use radicom::pixel::codec::{CodecParams, HtJ2kParams};
+
+    match params_for(target) {
+        Some(params) => Some(params),
+        None if target.suffix == "htj2k_lossy" => {
+            let codec = radicom_codecs::codec_registry()
+                .get_codec(&target.syntax)
+                .ok()?;
+            let CodecParams::HtJpeg2000(params) = codec.default_params() else {
+                return None;
+            };
+            Some(CodecParams::HtJpeg2000(HtJ2kParams {
+                quality: 0,
+                ..params
+            }))
+        }
+        None => None,
+    }
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("error: {error}");
@@ -157,7 +185,7 @@ fn measure_frame(
     }
     let src = PixelDataRef::from_dataset(source)?;
     let codec = radicom_codecs::codec_registry().get_codec(&target.syntax)?;
-    let params = params_for(target).unwrap_or_else(|| codec.default_params());
+    let params = comparison_params(target).unwrap_or_else(|| codec.default_params());
     let mut template = source.clone();
     template.remove(&radicom::model::tag::Tag::PIXEL_DATA);
     template.remove(&radicom::model::tag::Tag::NUMBER_OF_FRAMES);
@@ -234,7 +262,7 @@ fn benchmark(dir: &Path, runs: usize, format: Option<&str>, selected: Option<&st
 }
 
 fn encode(id: &str, source: &Dataset, target: &TargetFormat, runs: usize) -> Result<()> {
-    let params = params_for(target);
+    let params = comparison_params(target);
     let convert = || source.clone_with_syntax(target.syntax.clone(), params.clone());
     let encoded = convert()?;
     let expected = decode(&encoded)?;
@@ -421,7 +449,7 @@ mod tests {
             .expect("format")
             .remove(0);
         let encoded = source
-            .clone_with_syntax(target.syntax.clone(), params_for(&target))
+            .clone_with_syntax(target.syntax.clone(), comparison_params(&target))
             .expect("encode");
         let mut decoded = decode(&encoded).expect("decode");
         let mut raw = pixels(&decoded).expect("pixels");
@@ -435,7 +463,7 @@ mod tests {
             .add_frame(&raw)
             .expect("frame");
         let reencoded = decoded
-            .clone_with_syntax(target.syntax.clone(), params_for(&target))
+            .clone_with_syntax(target.syntax.clone(), comparison_params(&target))
             .expect("re-encode");
         assert_ne!(
             pixels(&reencoded).expect("codestream"),

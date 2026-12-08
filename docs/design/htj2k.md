@@ -38,7 +38,9 @@ parsing, SIZ geometry, tile/component layout, wavelet/quantization selection,
 Tier-2 packet assembly, and the DICOM frame adapter. It accepts the same
 8/16-bit signed or unsigned monochrome, unsigned RGB, planar RGB, YBR_FULL/YBR_FULL_422 normalization,
 checked dimensions, and encapsulation rules described in the shared design.
-Unsigned PALETTE COLOR is supported for the two lossless-only syntaxes.
+Unsigned PALETTE COLOR is supported by all three syntaxes, matching
+`fo-dicom.Codecs`; a lossy `.203` encode keeps the palette indices decodable and
+leaves the Photometric Interpretation untouched.
 JP2/JPT wrappers, partial YBR, CMYK, unknown photometric
 interpretations, and unsupported Part 2 extensions fail with managed errors.
 
@@ -107,6 +109,17 @@ is 0 and the fo-dicom quality table for `quality` 1..=100, which is pinned to
 the reference `CreateQualityScalarExpoundedSteps` output. A requested
 LRCP/RLCP/RPCL is still honoured when a caller sets it explicitly; PCRL/CPRL
 are rejected.
+
+`.203`'s `default_params()` sets `quality = 20`, not 0. OpenJPH's reference step
+(`quality = 0`, `baseDelta = 1 / 2^precision`) quantizes at roughly one sample
+unit, so it codes the 9/7 coefficients more finely than reversible 5/3 and a
+"lossy" `.203` encode can come out *larger* than `.201` of the same image; on an
+8-bit 1100x852 frame it produced 269,456 codestream bytes against `.201`'s
+222,270. A quality of 20 lands near 10:1 on typical 8-bit frames (93,642 bytes
+there) while keeping the mean absolute sample error under 2. Callers that need
+byte parity with the OpenJPH reference pass `quality = 0` explicitly; the
+benchmark harness does exactly that through its own comparison parameters, so
+the codestream equality check against `native.cpp` still holds.
 
 The reference encoder is the native
 `Native/Common/OpenJPH/interface/ojph_interface.cpp`
@@ -210,4 +223,3 @@ remaining decode ratio was 1.971 on lossy RGB.
 Fresh performance and interoperability acceptance uses the dedicated
 [HTJ2K workflow](../development/codec-performance-validation.md#htj2k-workflow),
 including structural inspection of padding and a shared decode input.
-

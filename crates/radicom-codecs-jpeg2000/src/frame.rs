@@ -59,7 +59,7 @@ impl Layout {
         Ok(layout)
     }
 
-    pub(crate) fn source(d: &PixelDataRef<'_>, lossless_syntax: bool) -> Result<Self, String> {
+    pub(crate) fn source(d: &PixelDataRef<'_>) -> Result<Self, String> {
         let layout = Self::values(
             d.width(),
             d.height(),
@@ -77,9 +77,6 @@ impl Layout {
             )
         {
             return Err("JPEG 2000 color and palette encodings require unsigned pixels".into());
-        }
-        if layout.pi == PhotometricInterpretation::PaletteColor && !lossless_syntax {
-            return Err("PALETTE COLOR requires a lossless-only JPEG 2000 transfer syntax".into());
         }
         Ok(layout)
     }
