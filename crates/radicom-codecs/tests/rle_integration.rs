@@ -212,3 +212,69 @@ fn encode_rejects_a_subsampled_photometric_interpretation() {
     );
     assert_eq!(dst.number_of_frames(), before, "no frame may be appended");
 }
+
+/// `radicom 0.4.3` transcodes encapsulated→encapsulated Pixel Data one frame at
+/// a time: it decodes each source frame and hands the target codec a single
+/// frame, which appends to the destination. Both codecs are this workspace's,
+/// so the fused path must reproduce every source frame exactly.
+#[test]
+fn transcodes_multiframe_rle_to_jpeg2000_lossless_frame_by_frame() {
+    let _guard = install();
+    let frames: [Vec<u8>; 2] = [
+        (0..16u8)
+            .map(|value| value.wrapping_mul(7).wrapping_add(3))
+            .collect(),
+        (0..16u8)
+            .map(|value| value.wrapping_mul(11).wrapping_add(5))
+            .collect(),
+    ];
+    let mut source = Dataset::new();
+    source.set_transfer_syntax(syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone());
+    for (tag, value) in [
+        (Tag::ROWS, 4u16),
+        (Tag::COLUMNS, 4u16),
+        (Tag::BITS_ALLOCATED, 8u16),
+        (Tag::BITS_STORED, 8u16),
+        (Tag::HIGH_BIT, 7u16),
+        (Tag::SAMPLES_PER_PIXEL, 1u16),
+        (Tag::PIXEL_REPRESENTATION, 0u16),
+    ] {
+        source.insert_value(tag, value);
+    }
+    source.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+    {
+        let mut pixels = PixelData::create_new(&mut source).unwrap();
+        for frame in &frames {
+            pixels.add_frame(frame.clone()).unwrap();
+        }
+    }
+
+    let rle = source
+        .clone_with_syntax(syntaxes::RLE_LOSSLESS.clone(), None)
+        .unwrap();
+    let j2k = rle
+        .clone_with_syntax(syntaxes::JPEG_2000_LOSSLESS.clone(), None)
+        .unwrap();
+    assert_eq!(
+        j2k.transfer_syntax().uid(),
+        syntaxes::JPEG_2000_LOSSLESS.uid()
+    );
+
+    let decoded = j2k
+        .clone_with_syntax(syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(), None)
+        .unwrap();
+    let pixels = PixelDataRef::from_dataset(&decoded).unwrap();
+    assert_eq!(pixels.number_of_frames(), 2);
+    for (index, frame) in frames.iter().enumerate() {
+        assert_eq!(
+            pixels
+                .get_frame(index as u32)
+                .unwrap()
+                .data()
+                .unwrap()
+                .to_vec(),
+            *frame,
+            "frame {index} must survive the fused RLE -> JPEG 2000 transcode"
+        );
+    }
+}

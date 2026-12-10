@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-10
+
+### Changed
+
+- Updated `radicom` to 0.4.3, which resolves `radicom-dict` to 0.4.3. The codec contract,
+  parameter types and transfer-syntax constants are unchanged, so no codec code changed; the
+  new `ReadOptions` fields (`deflated_memory_limit`, `temp_dir`) and the dataset-body openers
+  are reader APIs this workspace does not use, and it constructs no `ReadOptions` literal.
+- `radicom 0.4.3` decodes an encapsulated-to-encapsulated transcode one frame at a time, so the
+  native intermediate stays at a single frame instead of the whole image. The target codec
+  receives one decoded frame per call and appends it, which is the contract these codecs
+  already implement; a new facade integration test transcodes two RLE Lossless frames to
+  JPEG 2000 Lossless and checks that both frames survive.
+- The workspace release version and the five internal `radicom-codecs*` pins to 0.4.3.
+
 ## [0.4.2] - 2026-12-09
 
 ### Changed

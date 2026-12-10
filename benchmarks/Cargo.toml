@@ -8,7 +8,7 @@ rust-version = "1.89"
 publish = false
 
 [dependencies]
-radicom = "0.4.2"
+radicom = "0.4.3"
 radicom-codecs = { path = "../crates/radicom-codecs" }
 radicom-codecs-tool = { path = "../crates/radicom-codecs-tool" }
 serde = { version = "1", features = ["derive"] }
