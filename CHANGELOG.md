@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
+### Changed
+
+- Updated `radicom` to 0.5.0, which resolves `radicom-dict` to 0.5.0. The codec contract,
+  parameter types and transfer-syntax constants are unchanged, so no codec code changed. The
+  `Codec` trait gained one additive method, `decode_frame_to` (default `None`) plus the
+  `StreamSink` trait it writes to: an opt-in streaming decode these codecs do not advertise, so
+  the core keeps calling `decode` for a whole frame.
+- The `render` feature's new image pipeline (`DicomImage`, `Band`, `RectData`, `ImageSink`,
+  `RowFormat`, …) is surface this workspace neither enables nor uses, so `Band` and `RectData`
+  becoming `#[non_exhaustive]` had no callers to fix.
+- `radicom 0.5.0` unpacks a multi-frame single-bit frame MSB first for the Multi-frame Single Bit
+  Secondary Capture SOP class. Frame extraction stays core behavior, and the codecs here read
+  frames through it unchanged.
+- Dependency patches realigned with `radicom 0.5.0`: `chrono` 0.4.46, `cc` 1.14, `find-msvc-tools`
+  0.1.18, `r-efi` 7.2, `memchr` 2.8.4, `getrandom` 0.4.4, `crc32fast` 1.5.6, `pin-project-lite`
+  0.2.19, `android_system_properties` 0.1.7, `tracing-core` 0.1.37 and `tracing-attributes`
+  0.1.32; the benchmarks crate also picks up `serde` 1.0.230 and `serde_json` 1.0.157. This
+  workspace declares no base package of its own, so every one of them arrives through `radicom`
+  and no manifest requirement changed.
+- The workspace release version and the five internal `radicom-codecs*` pins to 0.5.0.
+
 ## [0.4.3] - 2026-12-10
 
 ### Changed

@@ -24,13 +24,13 @@ transfer syntaxes. It mirrors the split between the C# `fo-dicom` and
 
 ```toml
 [dependencies]
-radicom = "0.4.3"
-radicom-codecs = "0.4.3"
+radicom = "0.5.0"
+radicom-codecs = "0.5.0"
 ```
 
-Version `0.4.3` targets `radicom 0.4.3` and requires Rust 1.89 or newer. When
+Version `0.5.0` targets `radicom 0.5.0` and requires Rust 1.89 or newer. When
 upgrading from an earlier `radicom-codecs` release, update your direct `radicom`
-dependency to `0.4.3` as well: codec types and the global registry belong to that
+dependency to `0.5.0` as well: codec types and the global registry belong to that
 core version.
 
 The facade crate re-exports every codec type and owns registration. Depend on a

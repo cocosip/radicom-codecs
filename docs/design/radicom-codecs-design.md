@@ -46,7 +46,7 @@ The implementation depends on the published `radicom` crate from crates.io:
 
 ```toml
 [dependencies]
-radicom = "0.4.3"
+radicom = "0.5.0"
 ```
 
 It must not use a local path dependency, so CI and consumers build exactly the
@@ -86,8 +86,23 @@ pub trait Codec: Send + Sync {
         dst: &mut PixelData<'_>,
         params: &CodecParams,
     ) -> Result<(), radicom::error::Error>;
+    // Added by radicom 0.5.0; default `None` means "decode the whole frame".
+    fn decode_frame_to(
+        &self,
+        src: &PixelDataRef<'_>,
+        frame: u32,
+        sink: &mut dyn StreamSink,
+    ) -> Option<Result<(), radicom::error::Error>> {
+        None
+    }
 }
 ```
+
+`decode_frame_to` is an additive, opt-in streaming capability: a codec that
+returns `None` keeps the whole-frame `decode` path the core falls back to, which
+is what every codec here does. Streaming a frame into a `StreamSink` only pays
+off for multi-GB encapsulated frames, so the codecs adopt it when such a frame
+is actually the target workload, not before.
 
 The facade registers an `Arc<dyn Codec>` for every supported transfer syntax and
 injects one `Arc<dyn CodecRegistry>` with `radicom::pixel::codec::set_codec_registry`.
@@ -112,7 +127,7 @@ the following standard transfer syntax constants used by codec registration:
 - `HTJ2K_LOSSLESS_RPCL`
 - `HTJ2K_LOSSY`
 
-The released `radicom 0.4.3` transfer-syntax table is reconciled with its
+The released `radicom 0.5.0` transfer-syntax table is reconciled with its
 generated UID dictionary, the DICOM transfer syntax definitions, and fo-dicom:
 HTJ2K uses `.201`, `.202`, and `.203`. The codec project must assert those values
 and must not silently register under a different UID.
@@ -378,6 +393,32 @@ dependency update is `radicom 0.4.3`, which resolves its companion
 types and the global registry belong to one core version. External reference
 matrices quoted in the family documents are historical evidence and have not
 been re-run for this upgrade.
+
+For the `radicom 0.5.0` dependency upgrade, the Windows workspace suite passes
+525 all-features tests, along with fmt, Clippy (default and all features),
+rustdoc with `-D warnings`, the Rust 1.89 all-features check, the AArch64
+all-targets check, and the packaged-metadata check for the five published
+crates. The parameter types, the transfer-syntax constants and every method the
+codecs already implement are unchanged, so no codec code changed. `Codec` gained
+one additive method, `decode_frame_to` (default `None`) plus the `StreamSink`
+trait it writes to, an
+opt-in streaming decode that every codec here leaves at the default, so the core
+keeps calling `decode` for a whole frame. The `render` feature's new image
+pipeline is surface this workspace neither enables nor uses, so `Band` and
+`RectData` becoming `#[non_exhaustive]` had no callers to fix. Frame extraction
+for the Multi-frame Single Bit Secondary Capture SOP class now unpacks MSB first
+inside the core, which these codecs inherit unchanged. The dependency update is
+`radicom 0.5.0`, which resolves its companion `radicom-dict` to `0.5.0`; both
+core versions cannot be mixed because codec types and the global registry belong
+to one core version. The published crates declare no base package of their own,
+so the patches `radicom 0.5.0` moved (`chrono` 0.4.46, `cc` 1.14, `find-msvc-tools`
+0.1.18 and the rest) arrive through it; every package the two lockfiles share
+resolves to the core's version except `tracing-core`/`tracing-attributes`, where
+the published `tracing = "0.1"` range lets this workspace take one patch newer
+than the core's own lockfile. The benchmarks crate's direct `serde` and
+`serde_json` resolve to 1.0.230 and 1.0.157, the same as `radicom`. External
+reference matrices quoted in the family documents are historical evidence and
+have not been re-run for this upgrade.
 
 Acceptance rules are:
 
