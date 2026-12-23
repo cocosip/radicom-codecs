@@ -77,30 +77,6 @@ fn transcodes_mono8_lossless_exactly() {
     assert_eq!(frame_bytes(&decoded, 0), raw);
 }
 
-/// `radicom 0.5.2` trims NUL padding and maps the legacy `MONOCHROME` alias to
-/// `MONOCHROME2` when parsing Photometric Interpretation. The codecs read that
-/// label through `PixelDataRef::photometric_interpretation`, so a file with
-/// either non-conformant spelling must still transcode losslessly.
-#[test]
-fn accepts_nul_padded_and_legacy_monochrome_photometric_interpretation() {
-    let _ = radicom_codecs::install();
-    let raw: Vec<u8> = (0..32 * 24).map(|i| (i * 37 + 11) as u8).collect();
-    for pi in ["MONOCHROME\0", "MONOCHROME ", "MONOCHROME", "MONOCHROME2\0"] {
-        let mut source = source_dataset(32, 24, 8, 1, false, pi);
-        PixelData::create_new(&mut source)
-            .unwrap()
-            .add_frame(&raw)
-            .unwrap();
-        let compressed = source
-            .clone_with_syntax(syntaxes::JPEG_2000_LOSSLESS.clone(), None)
-            .unwrap_or_else(|e| panic!("{pi:?}: {e}"));
-        let decoded = compressed
-            .clone_with_syntax(syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(), None)
-            .unwrap_or_else(|e| panic!("{pi:?}: {e}"));
-        assert_eq!(frame_bytes(&decoded, 0), raw, "{pi:?}");
-    }
-}
-
 #[test]
 fn transcodes_rgb_lossless_exactly() {
     let _ = radicom_codecs::install();

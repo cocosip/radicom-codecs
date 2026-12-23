@@ -440,7 +440,7 @@ family documents are historical evidence and have not been re-run for this
 upgrade.
 
 For the `radicom 0.5.2` dependency upgrade, the Windows workspace suite passes
-526 tests with default features and with all features, along with fmt, Clippy
+525 tests with default features and with all features, along with fmt, Clippy
 (default and all features), rustdoc with `-D warnings`, the Rust 1.89
 all-features check, the AArch64 all-targets check, the packaged-metadata check
 for the five published crates, and the benchmarks locked check. The codec
@@ -449,9 +449,8 @@ production codec code changed. `PhotometricInterpretation::parse` now trims NUL
 padding and accepts the legacy `MONOCHROME` value as `MONOCHROME2`; the additive
 `PhotometricInterpretation::from_dataset` reads `(0028,0004)` for the core
 reader, renderer and icon paths. Every codec reads the label through
-`PixelDataRef::photometric_interpretation`, so it inherits the tolerant parse;
-a facade integration test round-trips a `MONOCHROME` or NUL-padded source
-through JPEG 2000 Lossless. The dependency update is `radicom 0.5.2`, which
+`PixelDataRef::photometric_interpretation`, so it inherits the tolerant parse
+already covered by the core's tests. The dependency update is `radicom 0.5.2`, which
 resolves its companion `radicom-dict` to `0.5.2`; both core versions cannot be
 mixed because codec types and the global registry belong to one core version.
 No shared third-party dependency moved: both lockfiles change only `radicom`,

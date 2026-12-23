@@ -12,8 +12,7 @@
   `MONOCHROME` value as `MONOCHROME2`, and the additive
   `PhotometricInterpretation::from_dataset` reads `(0028,0004)`. The codecs resolve the label
   through `PixelDataRef::photometric_interpretation`, so sources with NUL-padded or legacy
-  photometric values now transcode instead of being rejected. A facade integration test
-  round-trips such a source through JPEG 2000 Lossless.
+  photometric values now transcode instead of being rejected.
 - No shared third-party dependency moved: both lockfiles only update `radicom`, `radicom-dict`
   and the workspace crates.
 - The workspace release version and the five internal `radicom-codecs*` pins to 0.5.2.
