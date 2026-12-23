@@ -46,7 +46,7 @@ The implementation depends on the published `radicom` crate from crates.io:
 
 ```toml
 [dependencies]
-radicom = "0.5.0"
+radicom = "0.5.1"
 ```
 
 It must not use a local path dependency, so CI and consumers build exactly the
@@ -127,7 +127,7 @@ the following standard transfer syntax constants used by codec registration:
 - `HTJ2K_LOSSLESS_RPCL`
 - `HTJ2K_LOSSY`
 
-The released `radicom 0.5.0` transfer-syntax table is reconciled with its
+The released `radicom 0.5.1` transfer-syntax table is reconciled with its
 generated UID dictionary, the DICOM transfer syntax definitions, and fo-dicom:
 HTJ2K uses `.201`, `.202`, and `.203`. The codec project must assert those values
 and must not silently register under a different UID.
@@ -419,6 +419,25 @@ than the core's own lockfile. The benchmarks crate's direct `serde` and
 `serde_json` resolve to 1.0.230 and 1.0.157, the same as `radicom`. External
 reference matrices quoted in the family documents are historical evidence and
 have not been re-run for this upgrade.
+
+For the `radicom 0.5.1` dependency upgrade, the Windows workspace suite passes
+525 all-features tests, along with fmt, Clippy (default and all features),
+rustdoc with `-D warnings`, the Rust 1.89 all-features check, the AArch64
+all-targets check, and the packaged-metadata check for the five published
+crates. The codec contract, parameter types and transfer-syntax constants are
+unchanged, so no codec code changed. `ReadOptions` gained
+`convert_wrong_length_to_un` (default `false`); this workspace constructs no
+`ReadOptions` literal, so the additive field needed no change. The dependency
+update is `radicom 0.5.1`, which resolves its companion `radicom-dict` to
+`0.5.1`; both core versions cannot be mixed because codec types and the global
+registry belong to one core version. The published crates declare no base
+package of their own, so the patches `radicom 0.5.1` moved (`autocfg` 1.5.2,
+`cc` 1.15.0, `libc` 0.2.192, `tracing` 0.1.45 and `uuid` 1.30.0) arrive through
+it; every package the two lockfiles share resolves to the core's version. The
+benchmarks crate's direct `serde` and `serde_json` resolve to 1.0.230 and
+1.0.157, the same as `radicom`. External reference matrices quoted in the
+family documents are historical evidence and have not been re-run for this
+upgrade.
 
 Acceptance rules are:
 

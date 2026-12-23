@@ -24,13 +24,13 @@ transfer syntaxes. It mirrors the split between the C# `fo-dicom` and
 
 ```toml
 [dependencies]
-radicom = "0.5.0"
-radicom-codecs = "0.5.0"
+radicom = "0.5.1"
+radicom-codecs = "0.5.1"
 ```
 
-Version `0.5.0` targets `radicom 0.5.0` and requires Rust 1.89 or newer. When
+Version `0.5.1` targets `radicom 0.5.1` and requires Rust 1.89 or newer. When
 upgrading from an earlier `radicom-codecs` release, update your direct `radicom`
-dependency to `0.5.0` as well: codec types and the global registry belong to that
+dependency to `0.5.1` as well: codec types and the global registry belong to that
 core version.
 
 The facade crate re-exports every codec type and owns registration. Depend on a
@@ -152,7 +152,8 @@ the release workflow: it verifies the tag against every crate version, re-runs t
 gates, publishes the crates to crates.io in dependency order, and creates a GitHub
 release whose notes compare the previous and current version. The version-bump,
 tagging, and recovery steps are in
-[docs/development/releasing.md](docs/development/releasing.md).
+[docs/development/releasing.md](docs/development/releasing.md). Release history is
+recorded in [docs/changelog.md](docs/changelog.md).
 
 ## License
 

@@ -7,7 +7,7 @@ version, re-runs the gates, publishes the five crates in dependency order and
 writes the release notes from the commit range, while `.github/workflows/ci.yml`
 runs the same gates on a branch. This page records only what those files cannot.
 
-`CHANGELOG.md` is the record of what each release changed for its users; this page
+`docs/changelog.md` is the record of what each release changed for its users; this page
 is how a release gets made.
 
 ## Before tagging
@@ -32,7 +32,7 @@ stale makes `cargo build` fail before publish:
 3. Update the installation example and compatibility notes in `README.md` and the
    design/development docs: consumers must use the same core version as the codecs
    because codec types and the global registry belong to that version.
-4. Add the `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md` with the headings
+4. Add the `## [X.Y.Z] - YYYY-MM-DD` section to `docs/changelog.md` with the headings
    the release touched (`### Added`, `### Changed`, `### Fixed`). State a
    dependency bump there even when no code changed.
 
@@ -63,7 +63,7 @@ foreach ($pkg in 'radicom-codecs-rle','radicom-codecs-jpeg','radicom-codecs-jpeg
 ## Cutting the release
 
 ```powershell
-# After Cargo.toml, Cargo.lock and CHANGELOG.md carry the new version:
+# After Cargo.toml, Cargo.lock and docs/changelog.md carry the new version:
 $releaseVersion = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).packages[0].version
 git tag "v$releaseVersion"
 git push origin "v$releaseVersion"

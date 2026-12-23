@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-23
+
+### Changed
+
+- Updated `radicom` to 0.5.1, which resolves `radicom-dict` to 0.5.1. The codec contract,
+  parameter types and transfer-syntax constants are unchanged, so no codec code changed.
+  `ReadOptions` gained `convert_wrong_length_to_un` (default `false`); this workspace constructs
+  no `ReadOptions` literal, so the additive field needed no change.
+- Dependency patches realigned with `radicom 0.5.1`: `autocfg` 1.5.2, `cc` 1.15.0, `libc`
+  0.2.192, `tracing` 0.1.45 and `uuid` 1.30.0. This workspace declares no base package of its
+  own, so every one of them arrives through `radicom` and no manifest requirement changed.
+- The changelog moved to `docs/changelog.md`.
+- The workspace release version and the five internal `radicom-codecs*` pins to 0.5.1.
+
 ## [0.5.0] - 2026-12-12
 
 ### Changed
