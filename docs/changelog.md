@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-23
+
+### Changed
+
+- Updated `radicom` to 0.5.2, which resolves `radicom-dict` to 0.5.2. The codec contract,
+  parameter types and transfer-syntax constants are unchanged, so no production codec code
+  changed. `PhotometricInterpretation::parse` now trims NUL padding and accepts the legacy
+  `MONOCHROME` value as `MONOCHROME2`, and the additive
+  `PhotometricInterpretation::from_dataset` reads `(0028,0004)`. The codecs resolve the label
+  through `PixelDataRef::photometric_interpretation`, so sources with NUL-padded or legacy
+  photometric values now transcode instead of being rejected. A facade integration test
+  round-trips such a source through JPEG 2000 Lossless.
+- No shared third-party dependency moved: both lockfiles only update `radicom`, `radicom-dict`
+  and the workspace crates.
+- The workspace release version and the five internal `radicom-codecs*` pins to 0.5.2.
+
 ## [0.5.1] - 2026-12-23
 
 ### Changed

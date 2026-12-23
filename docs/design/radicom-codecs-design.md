@@ -46,7 +46,7 @@ The implementation depends on the published `radicom` crate from crates.io:
 
 ```toml
 [dependencies]
-radicom = "0.5.1"
+radicom = "0.5.2"
 ```
 
 It must not use a local path dependency, so CI and consumers build exactly the
@@ -127,7 +127,7 @@ the following standard transfer syntax constants used by codec registration:
 - `HTJ2K_LOSSLESS_RPCL`
 - `HTJ2K_LOSSY`
 
-The released `radicom 0.5.1` transfer-syntax table is reconciled with its
+The released `radicom 0.5.2` transfer-syntax table is reconciled with its
 generated UID dictionary, the DICOM transfer syntax definitions, and fo-dicom:
 HTJ2K uses `.201`, `.202`, and `.203`. The codec project must assert those values
 and must not silently register under a different UID.
@@ -438,6 +438,27 @@ benchmarks crate's direct `serde` and `serde_json` resolve to 1.0.230 and
 1.0.157, the same as `radicom`. External reference matrices quoted in the
 family documents are historical evidence and have not been re-run for this
 upgrade.
+
+For the `radicom 0.5.2` dependency upgrade, the Windows workspace suite passes
+526 tests with default features and with all features, along with fmt, Clippy
+(default and all features), rustdoc with `-D warnings`, the Rust 1.89
+all-features check, the AArch64 all-targets check, the packaged-metadata check
+for the five published crates, and the benchmarks locked check. The codec
+contract, parameter types and transfer-syntax constants are unchanged, so no
+production codec code changed. `PhotometricInterpretation::parse` now trims NUL
+padding and accepts the legacy `MONOCHROME` value as `MONOCHROME2`; the additive
+`PhotometricInterpretation::from_dataset` reads `(0028,0004)` for the core
+reader, renderer and icon paths. Every codec reads the label through
+`PixelDataRef::photometric_interpretation`, so it inherits the tolerant parse;
+a facade integration test round-trips a `MONOCHROME` or NUL-padded source
+through JPEG 2000 Lossless. The dependency update is `radicom 0.5.2`, which
+resolves its companion `radicom-dict` to `0.5.2`; both core versions cannot be
+mixed because codec types and the global registry belong to one core version.
+No shared third-party dependency moved: both lockfiles change only `radicom`,
+`radicom-dict` and the workspace crates, and the benchmarks crate's direct
+`serde` and `serde_json` stay at 1.0.230 and 1.0.157. External reference
+matrices quoted in the family documents are historical evidence and have not
+been re-run for this upgrade.
 
 Acceptance rules are:
 
