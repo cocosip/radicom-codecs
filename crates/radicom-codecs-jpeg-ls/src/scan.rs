@@ -624,13 +624,170 @@ fn append_scan_input(
         return encode_line_scan(c, input, restart_interval, output);
     }
     match (c.components, c.near == 0) {
-        (1, true) => encode_interleaved::<1, true>(c, input, restart_interval, output),
+        (1, true) => encode_mono_lossless(c, input, restart_interval, output),
         (1, false) => encode_interleaved::<1, false>(c, input, restart_interval, output),
         (2, _) => encode_interleaved::<2, false>(c, input, restart_interval, output),
         (3, true) => encode_interleaved::<3, true>(c, input, restart_interval, output),
         (3, false) => encode_interleaved::<3, false>(c, input, restart_interval, output),
         _ => unreachable!("validated component count"),
     }
+}
+
+/// Row sample representation for the single-component lossless encoder.
+trait EncodeMonoSample: Copy {
+    fn as_u16(self) -> u16;
+    fn matching_run(samples: &[Self], reference: u16, near: u16) -> usize;
+}
+
+impl EncodeMonoSample for u16 {
+    #[inline(always)]
+    fn as_u16(self) -> u16 {
+        self
+    }
+
+    #[inline]
+    fn matching_run(samples: &[Self], reference: u16, near: u16) -> usize {
+        matching_mono_run_u16(samples, reference, near)
+    }
+}
+
+impl EncodeMonoSample for u8 {
+    #[inline(always)]
+    fn as_u16(self) -> u16 {
+        u16::from(self)
+    }
+
+    #[inline]
+    fn matching_run(samples: &[Self], reference: u16, _near: u16) -> usize {
+        debug_assert!(reference <= u16::from(u8::MAX));
+        matching_mono_run_u8(samples, reference as u8)
+    }
+}
+
+/// Lossless single-component scans avoid the component arrays and scratch row
+/// conversion of the generic interleaved encoder.
+fn encode_mono_lossless(
+    c: ScanConfig,
+    input: ScanInput<'_>,
+    restart_interval: u32,
+    output: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    match input {
+        ScanInput::Words(samples) => {
+            encode_mono_lossless_typed::<u16>(c, samples, restart_interval, output)
+        }
+        ScanInput::Bytes(samples) => {
+            encode_mono_lossless_typed::<u8>(c, samples, restart_interval, output)
+        }
+    }
+}
+
+fn encode_mono_lossless_typed<S: EncodeMonoSample>(
+    c: ScanConfig,
+    input: &[S],
+    restart_interval: u32,
+    output: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    debug_assert_eq!(c.near, 0);
+    let (range, limit, qbpp) = golomb_params(&c);
+    let quantizer = ErrorQuantizer::new(c.near, range);
+    let gradients = GradientTable::for_scan(c.preset, c.near);
+    let interval = u64::from(restart_interval);
+    let mut restart_index = 0u8;
+    let mut writer = BitWriter::from_bytes(output);
+    let mut contexts = [RegularContext::new(range); 365];
+    let mut run_contexts = [RunContext::new(0, range), RunContext::new(1, range)];
+    let mut run_index = 0usize;
+    let stride = c.width + 2;
+    let mut stack_lines = [0u16; 32];
+    let mut allocated_lines;
+    let lines = if stride * 2 <= stack_lines.len() {
+        &mut stack_lines[..stride * 2]
+    } else {
+        allocated_lines = vec![0u16; stride * 2];
+        &mut allocated_lines
+    };
+    let (mut previous, mut current) = lines.split_at_mut(stride);
+    let mut previous_left = 0u16;
+    for y in 0..c.height {
+        let input_row = &input[y * c.width..(y + 1) * c.width];
+        if interval != 0 && y != 0 && (y as u64).is_multiple_of(interval) {
+            writer = end_restart_interval(writer, &mut restart_index);
+            reset_restart_state(
+                range,
+                &mut contexts,
+                &mut run_contexts,
+                std::slice::from_mut(&mut run_index),
+                previous,
+                std::slice::from_mut(&mut previous_left),
+            );
+        }
+        previous[0] = previous_left;
+        previous[c.width + 1] = previous[c.width];
+        current[0] = previous[1];
+        for (dst, &sample) in current[1..=c.width].iter_mut().zip(input_row) {
+            *dst = sample.as_u16();
+        }
+        let mut ra = current[0];
+        let mut horizontal = gradients.quantize(i32::from(previous[1]) - i32::from(previous[0]));
+        let mut x = 0usize;
+        while x < c.width {
+            let rc = previous[x];
+            let rb = previous[x + 1];
+            let rd = previous[x + 2];
+            let next = gradients.quantize(i32::from(rd) - i32::from(rb));
+            let qs =
+                (next * 9 + horizontal) * 9 + gradients.quantize(i32::from(rc) - i32::from(ra));
+            horizontal = next;
+            if qs == 0 {
+                let room = c.width - x;
+                let run = S::matching_run(&input_row[x..], ra, c.near);
+                encode_run_length(&mut writer, run, &mut run_index, run == room)?;
+                if run == room {
+                    x += run;
+                } else {
+                    let pos = x + run;
+                    encode_run_interrupt(
+                        &mut writer,
+                        &mut run_contexts,
+                        run_index,
+                        i32::from(input_row[pos].as_u16()),
+                        i32::from(ra),
+                        i32::from(previous[pos + 1]),
+                        &c,
+                        quantizer,
+                        limit,
+                        qbpp,
+                    );
+                    run_index = run_index.saturating_sub(1);
+                    x = pos + 1;
+                    if run != 0 {
+                        horizontal =
+                            gradients.quantize(i32::from(previous[x + 1]) - i32::from(previous[x]));
+                    }
+                }
+            } else {
+                encode_regular(
+                    &mut writer,
+                    &mut contexts[qs.unsigned_abs() as usize],
+                    qs,
+                    i32::from(input_row[x].as_u16()),
+                    i32::from(ra),
+                    i32::from(rb),
+                    i32::from(rc),
+                    &c,
+                    quantizer,
+                    limit,
+                    qbpp,
+                );
+                x += 1;
+            }
+            ra = current[x];
+        }
+        previous_left = previous[1];
+        std::mem::swap(&mut previous, &mut current);
+    }
+    Ok(writer.finish())
 }
 
 fn encode_interleaved<const COMPONENTS: usize, const LOSSLESS: bool>(
@@ -792,6 +949,60 @@ fn matching_run<const COMPONENTS: usize>(
     samples
         .iter()
         .take_while(|sample| (0..COMPONENTS).all(|i| sample[i].abs_diff(reference[i]) <= near))
+        .count()
+}
+
+fn matching_mono_run_u16(samples: &[u16], reference: u16, near: u16) -> usize {
+    let Some(&first) = samples.first() else {
+        return 0;
+    };
+    if first.abs_diff(reference) > near {
+        return 0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if samples.len() >= 16 {
+        return matching_mono_run(samples, reference, near);
+    }
+    samples
+        .iter()
+        .take_while(|&&sample| sample.abs_diff(reference) <= near)
+        .count()
+}
+
+/// Lossless byte runs compare equality, so a byte-wide SSE2 scan is enough.
+#[inline]
+fn matching_mono_run_u8(samples: &[u8], reference: u8) -> usize {
+    let Some(&first) = samples.first() else {
+        return 0;
+    };
+    if first != reference {
+        return 0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if samples.len() >= 16 {
+        use std::arch::x86_64::*;
+        let (blocks, tail) = samples.as_chunks::<16>();
+        // SAFETY: SSE2 is available on x86-64 and each load reads 16 bytes.
+        unsafe {
+            let reference = _mm_set1_epi8(reference as i8);
+            for (index, block) in blocks.iter().enumerate() {
+                let values = _mm_loadu_si128(block.as_ptr().cast());
+                let matches = _mm_cmpeq_epi8(values, reference);
+                let mask = _mm_movemask_epi8(matches) as u16;
+                if mask != u16::MAX {
+                    return index * 16 + mask.trailing_ones() as usize;
+                }
+            }
+        }
+        return blocks.len() * 16
+            + tail
+                .iter()
+                .take_while(|&&sample| sample == reference)
+                .count();
+    }
+    samples
+        .iter()
+        .take_while(|&&sample| sample == reference)
         .count()
 }
 
@@ -1083,6 +1294,79 @@ fn is_byte_lossless(c: &ScanConfig) -> bool {
     c.near == 0 && c.maxval == 255 && c.preset.maxval == 255 && c.preset.reset == 64
 }
 
+/// Single-component scans decode directly into scalar rows, avoiding the
+/// per-sample component arrays and window iterators of the interleaved path.
+fn decode_mono_interleaved<T: OutputSample, const BYTE_LOSSLESS: bool>(
+    c: ScanConfig,
+    scan: &[u8],
+    restart_interval: u32,
+) -> Result<Vec<T>, String> {
+    if c.maxval != c.preset.maxval {
+        return Err("JPEG-LS scan and preset MAXVAL differ".into());
+    }
+    let (range, limit, qbpp) = golomb_params(&c);
+    let segments = if restart_interval == 0 {
+        Vec::new()
+    } else {
+        split_restart_segments(
+            scan,
+            restart_interval,
+            expected_segments(&c, restart_interval),
+        )?
+    };
+    let gradients = GradientTable::for_scan(c.preset, c.near);
+    let interval = u64::from(restart_interval);
+    let mut segment_index = 0usize;
+    let mut reader = BitReader::new(segments.first().copied().unwrap_or(scan));
+    let mut contexts = [RegularContext::new(range); 365];
+    let mut run_contexts = [RunContext::new(0, range), RunContext::new(1, range)];
+    let mut run_index = 0usize;
+    let stride = c.width + 2;
+    let mut stack_lines = [T::default(); 32];
+    let mut allocated_lines;
+    let lines = if stride * 2 <= stack_lines.len() {
+        &mut stack_lines[..stride * 2]
+    } else {
+        allocated_lines = vec![T::default(); stride * 2];
+        &mut allocated_lines
+    };
+    let (mut previous, mut current) = lines.split_at_mut(stride);
+    let mut previous_left = T::default();
+    let mut output = Vec::with_capacity(c.width * c.height);
+    for y in 0..c.height {
+        if interval != 0 && y != 0 && (y as u64).is_multiple_of(interval) {
+            begin_restart_interval(&mut reader, &segments, &mut segment_index)?;
+            reset_restart_state(
+                range,
+                &mut contexts,
+                &mut run_contexts,
+                std::slice::from_mut(&mut run_index),
+                previous,
+                std::slice::from_mut(&mut previous_left),
+            );
+        }
+        run_index = decode_component_line::<T, BYTE_LOSSLESS>(
+            &mut reader,
+            &mut contexts,
+            &mut run_contexts,
+            run_index,
+            previous,
+            previous_left,
+            &mut current[1..1 + c.width],
+            &c,
+            &gradients,
+            range,
+            limit,
+            qbpp,
+        )?;
+        output.extend_from_slice(&current[1..1 + c.width]);
+        previous_left = previous[1];
+        std::mem::swap(&mut previous, &mut current);
+    }
+    reader.finish()?;
+    Ok(output)
+}
+
 fn decode_interleaved<
     T: OutputSample,
     const COMPONENTS: usize,
@@ -1093,6 +1377,9 @@ fn decode_interleaved<
     scan: &[u8],
     restart_interval: u32,
 ) -> Result<Vec<T>, String> {
+    if COMPONENTS == 1 {
+        return decode_mono_interleaved::<T, BYTE_LOSSLESS>(c, scan, restart_interval);
+    }
     if c.maxval != c.preset.maxval {
         return Err("JPEG-LS scan and preset MAXVAL differ".into());
     }
@@ -1289,6 +1576,7 @@ fn decode_interleaved<
 /// sample of the line before it, and `current` receives the decoded line; the
 /// buffers are component-local so a sub-sampled scan can use planes of
 /// different widths. Returns the updated run-mode index.
+#[inline(always)]
 fn decode_component_line<T: OutputSample, const BYTE_LOSSLESS: bool>(
     reader: &mut BitReader<'_>,
     contexts: &mut [RegularContext; 365],
@@ -1565,6 +1853,75 @@ mod tests {
                     assert_eq!(matching_run(&interrupted, reference, near), index);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mono_run_matching_matches_scalar_across_vector_boundaries() {
+        for length in 0..=65 {
+            for matched in 0..=length {
+                let bytes: Vec<u8> = (0..length)
+                    .map(|index| if index < matched { 7 } else { 9 })
+                    .collect();
+                assert_eq!(matching_mono_run_u8(&bytes, 7), matched);
+                let words: Vec<u16> = bytes.iter().map(|&value| u16::from(value) << 8).collect();
+                assert_eq!(matching_mono_run_u16(&words, 7 << 8, 0), matched);
+                let near_words: Vec<u16> = (0..length)
+                    .map(|index| {
+                        if index < matched {
+                            (7 << 8) + if index % 2 == 0 { 0 } else { 2 }
+                        } else {
+                            9 << 8
+                        }
+                    })
+                    .collect();
+                assert_eq!(matching_mono_run_u16(&near_words, 7 << 8, 2), matched);
+            }
+        }
+    }
+
+    #[test]
+    fn mono_lossless_encoder_matches_generic_path_with_restarts() {
+        let width = 19usize;
+        let height = 7usize;
+        let preset = Preset::defaults(255, 0).unwrap();
+        let cfg = ScanConfig {
+            width,
+            height,
+            components: 1,
+            maxval: 255,
+            near: 0,
+            ilv: 0,
+            preset,
+        };
+        let words: Vec<u16> = (0..width * height)
+            .map(|index| {
+                let x = index % width;
+                let row = index / width;
+                let base = (row * 37 % 200) as u16;
+                if x < width / 2 || x.is_multiple_of(5) {
+                    base
+                } else {
+                    base + ((x * 13 + row * 7) % 50) as u16
+                }
+            })
+            .collect();
+        let bytes: Vec<u8> = words.iter().map(|&value| value as u8).collect();
+        for restart in [0, 2] {
+            let expected =
+                encode_interleaved::<1, true>(cfg, ScanInput::Words(&words), restart, Vec::new())
+                    .unwrap();
+            let actual =
+                encode_mono_lossless(cfg, ScanInput::Words(&words), restart, Vec::new()).unwrap();
+            assert_eq!(actual, expected);
+            let expected_bytes =
+                encode_interleaved::<1, true>(cfg, ScanInput::Bytes(&bytes), restart, Vec::new())
+                    .unwrap();
+            let actual_bytes =
+                encode_mono_lossless(cfg, ScanInput::Bytes(&bytes), restart, Vec::new()).unwrap();
+            assert_eq!(actual_bytes, expected_bytes);
+            assert_eq!(decode_scan(cfg, &actual, restart).unwrap(), words);
+            assert_eq!(decode_scan(cfg, &expected_bytes, restart).unwrap(), words);
         }
     }
 
