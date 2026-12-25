@@ -9,6 +9,29 @@ use crate::{
 };
 use std::{cell::RefCell, rc::Rc};
 
+const RUN_BULK_LIMIT: usize = 32;
+
+/// Prefix sums of the chunks consumed by consecutive `1` run bits for each
+/// starting run index. Fits in 32 bits because a run never exceeds a 16-bit
+/// line width.
+const RUN_PREFIX: [[u32; RUN_BULK_LIMIT + 1]; 32] = {
+    let mut table = [[0u32; RUN_BULK_LIMIT + 1]; 32];
+    let mut index = 0;
+    while index < table.len() {
+        let mut count = 1;
+        let mut sum = 0u32;
+        while count <= RUN_BULK_LIMIT {
+            let step = index + count - 1;
+            let step = if step < 32 { step } else { 31 };
+            sum += 1u32 << J[step];
+            table[index][count] = sum;
+            count += 1;
+        }
+        index += 1;
+    }
+    table
+};
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ScanConfig {
     pub width: usize,
@@ -500,7 +523,7 @@ fn encode_run_length(
     Ok(())
 }
 
-#[inline]
+#[inline(always)]
 fn decode_run_length(
     reader: &mut BitReader<'_>,
     room: usize,
@@ -509,6 +532,44 @@ fn decode_run_length(
     let mut remaining = room;
     loop {
         let ones = reader.run_prefix()?;
+        if usize::from(ones) <= RUN_BULK_LIMIT {
+            let start = *index;
+            let sum = RUN_PREFIX[start][usize::from(ones)] as usize;
+            if sum < remaining {
+                *index = (start + usize::from(ones)).min(31);
+                remaining -= sum;
+                if ones == reader.buffered_bits() {
+                    reader.skip_buffered(ones);
+                    continue;
+                }
+                reader.skip_buffered(ones + 1);
+                let width = J[*index];
+                let tail = if width == 0 {
+                    0
+                } else {
+                    reader.read_bits(width)? as usize
+                };
+                if tail > remaining {
+                    return Err("run exceeds line".into());
+                }
+                return Ok(room - remaining + tail);
+            }
+            let mut count = 1usize;
+            while count < usize::from(ones) {
+                if RUN_PREFIX[start][count] as usize >= remaining {
+                    break;
+                }
+                count += 1;
+            }
+            let before = RUN_PREFIX[start][count - 1] as usize;
+            let chunk = RUN_PREFIX[start][count] as usize - before;
+            *index = (start + count - 1).min(31);
+            if chunk == remaining - before {
+                *index = (*index + 1).min(31);
+            }
+            reader.skip_buffered(count as u8);
+            return Ok(room);
+        }
         for bit in 0..ones {
             let chunk = 1usize << J[*index];
             if chunk >= remaining {
