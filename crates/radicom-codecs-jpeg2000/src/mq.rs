@@ -73,6 +73,13 @@ impl Contexts {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MqEncoderState {
+    a: u32,
+    c: u32,
+    ct: i32,
+}
+
 #[derive(Debug)]
 pub(crate) struct MqEncoder {
     data: Vec<u8>,
@@ -107,57 +114,95 @@ impl MqEncoder {
         self.contexts = INITIAL_CONTEXTS;
     }
 
+    #[inline(always)]
+    pub(crate) fn state(&self) -> MqEncoderState {
+        MqEncoderState {
+            a: self.a,
+            c: self.c,
+            ct: self.ct,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn restore_state(&mut self, state: MqEncoderState) {
+        self.a = state.a;
+        self.c = state.c;
+        self.ct = state.ct;
+    }
+
+    /// Cold entry point used by tests and single-decision callers.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn encode(&mut self, bit: bool, context: usize) {
-        let state = self.contexts[context];
-        let lps = bit != (state & 0x1_0000 != 0);
-        let qe = state & 0xffff;
-        let interval = self.a - qe;
-        self.a = interval;
+        let mut state = self.state();
+        self.encode_hot(&mut state, bit, context);
+        self.restore_state(state);
+    }
+
+    /// Encodes one decision while the arithmetic registers live in the
+    /// caller's local state. Tier-1 keeps that state across whole passes so
+    /// the hot loop does not spill it around every decision.
+    #[inline(always)]
+    pub(crate) fn encode_hot(&mut self, state: &mut MqEncoderState, bit: bool, context: usize) {
+        debug_assert!(context < CONTEXT_COUNT);
+        // SAFETY: every caller derives the context from the fixed zero-context
+        // tables or the CTX_* constants, all below CONTEXT_COUNT.
+        let context_state = unsafe { *self.contexts.get_unchecked(context) };
+        let lps = bit != (context_state & 0x1_0000 != 0);
+        let qe = context_state & 0xffff;
+        let interval = state.a - qe;
+        state.a = interval;
         if !lps && interval >= 0x8000 {
-            self.c += qe;
+            state.c += qe;
             return;
         }
         // With a reduced interval below Qe, MPS and LPS exchange subintervals.
         let select_qe = lps ^ (interval < qe);
-        self.a = if select_qe { qe } else { interval };
-        self.c += if select_qe { 0 } else { qe };
+        state.a = if select_qe { qe } else { interval };
+        state.c += if select_qe { 0 } else { qe };
         let next = if lps {
-            state >> 24
+            context_state >> 24
         } else {
-            (state >> 17) & 0x7f
+            (context_state >> 17) & 0x7f
         };
-        self.contexts[context] = PROBABILITY_STATES[next as usize];
-        self.renorm();
-    }
-
-    #[inline]
-    fn renorm(&mut self) {
-        let mut remaining = self.a.leading_zeros() - 16;
-        self.a <<= remaining;
-        while remaining >= self.ct as u32 {
-            self.c <<= self.ct;
-            remaining -= self.ct as u32;
-            self.byte_out();
+        // SAFETY: both transition fields hold a 7-bit state index in 0..94.
+        unsafe {
+            *self.contexts.get_unchecked_mut(context) =
+                *PROBABILITY_STATES.get_unchecked(next as usize);
         }
-        self.c <<= remaining;
-        self.ct -= remaining as i32;
+        self.renorm_hot(state);
     }
 
-    fn byte_out(&mut self) {
-        let previous = self.data.last_mut().expect("MQ sentinel or previous byte");
-        if *previous != 0xFF && self.c & 0x0800_0000 != 0 {
+    #[inline(always)]
+    fn renorm_hot(&mut self, state: &mut MqEncoderState) {
+        let mut remaining = state.a.leading_zeros() - 16;
+        state.a <<= remaining;
+        while remaining >= state.ct as u32 {
+            state.c <<= state.ct;
+            remaining -= state.ct as u32;
+            self.byte_out_hot(state);
+        }
+        state.c <<= remaining;
+        state.ct -= remaining as i32;
+    }
+
+    #[inline(always)]
+    fn byte_out_hot(&mut self, state: &mut MqEncoderState) {
+        // SAFETY: `new`, `restart` and `flush` keep the sentinel byte in `data`.
+        let last = self.data.len() - 1;
+        let previous = unsafe { self.data.get_unchecked_mut(last) };
+        if *previous != 0xFF && state.c & 0x0800_0000 != 0 {
             *previous += 1;
-            self.c &= 0x07FF_FFFF;
+            state.c &= 0x07FF_FFFF;
         }
         if *previous == 0xFF {
-            self.data.push((self.c >> 20) as u8);
-            self.c &= 0xFFFFF;
-            self.ct = 7;
+            self.data.push((state.c >> 20) as u8);
+            state.c &= 0xFFFFF;
+            state.ct = 7;
         } else {
-            self.data.push((self.c >> 19) as u8);
-            self.c &= 0x7FFFF;
-            self.ct = 8;
+            self.data.push((state.c >> 19) as u8);
+            state.c &= 0x7FFFF;
+            state.ct = 8;
         }
     }
 
@@ -169,21 +214,32 @@ impl MqEncoder {
     }
 
     pub(crate) fn flush(&mut self) -> Vec<u8> {
-        let temp = self.c + self.a;
-        self.c |= 0xFFFF;
-        if self.c >= temp {
-            self.c -= 0x8000;
+        let mut state = self.state();
+        let temp = state.c + state.a;
+        state.c |= 0xFFFF;
+        if state.c >= temp {
+            state.c -= 0x8000;
         }
-        self.c <<= self.ct;
-        self.byte_out();
-        self.c <<= self.ct;
-        self.byte_out();
+        state.c <<= state.ct;
+        self.byte_out_hot(&mut state);
+        state.c <<= state.ct;
+        self.byte_out_hot(&mut state);
+        self.restore_state(state);
         if self.data.last() == Some(&0xFF) {
             self.data.pop();
         }
         self.data.remove(0);
         std::mem::take(&mut self.data)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MqDecoderState {
+    a: u32,
+    c: u64,
+    ct: i32,
+    position: usize,
+    current_byte: u8,
 }
 
 #[derive(Debug)]
@@ -200,106 +256,152 @@ pub(crate) struct MqDecoder<'a> {
 impl<'a> MqDecoder<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
         let current_byte = data.first().copied().unwrap_or(0xff);
-        let mut decoder = Self {
-            data,
-            position: 1,
-            current_byte,
+        let mut state = MqDecoderState {
             a: 0x8000,
             c: u64::from(current_byte) << 48,
             ct: 0,
-            contexts: Contexts::default(),
+            position: 1,
+            current_byte,
         };
-        decoder.byte_in();
-        decoder.c <<= 7;
-        decoder.ct -= 7;
-        decoder.a = 0x8000;
-        decoder
+        byte_in_state(data, &mut state);
+        state.c <<= 7;
+        state.ct -= 7;
+        state.a = 0x8000;
+        Self {
+            data,
+            position: state.position,
+            current_byte: state.current_byte,
+            a: state.a,
+            c: state.c,
+            ct: state.ct,
+            contexts: Contexts::default(),
+        }
     }
 
     pub(crate) fn contexts_mut(&mut self) -> &mut Contexts {
         &mut self.contexts
     }
 
+    #[inline(always)]
+    pub(crate) fn state(&self) -> MqDecoderState {
+        MqDecoderState {
+            a: self.a,
+            c: self.c,
+            ct: self.ct,
+            position: self.position,
+            current_byte: self.current_byte,
+        }
+    }
+
+    #[inline(always)]
+    #[cfg(test)]
+    pub(crate) fn restore_state(&mut self, state: MqDecoderState) {
+        self.a = state.a;
+        self.c = state.c;
+        self.ct = state.ct;
+        self.position = state.position;
+        self.current_byte = state.current_byte;
+    }
+
+    /// Cold entry point used by tests and single-decision callers.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn decode(&mut self, context: usize) -> bool {
-        let state = self.contexts.states[context];
-        let mps = state & 0x1_0000 != 0;
-        let qe = state & 0xffff;
-        let interval = self.a - qe;
+        let mut state = self.state();
+        let bit = self.decode_hot(&mut state, context);
+        self.restore_state(state);
+        bit
+    }
+
+    /// Decodes one decision while the arithmetic registers live in the
+    /// caller's local state, avoiding a spill around every decision.
+    #[inline(always)]
+    pub(crate) fn decode_hot(&mut self, state: &mut MqDecoderState, context: usize) -> bool {
+        debug_assert!(context < CONTEXT_COUNT);
+        // SAFETY: every caller derives the context from the fixed zero-context
+        // tables or the CTX_* constants, all below CONTEXT_COUNT.
+        let context_state = unsafe { *self.contexts.states.get_unchecked(context) };
+        let mps = context_state & 0x1_0000 != 0;
+        let qe = context_state & 0xffff;
+        let interval = state.a - qe;
         let threshold = u64::from(qe) << 48;
-        let select_qe = self.c < threshold;
-        self.a = if select_qe { qe } else { interval };
+        let select_qe = state.c < threshold;
+        state.a = if select_qe { qe } else { interval };
         if !select_qe {
-            self.c -= threshold;
+            state.c -= threshold;
             if interval >= 0x8000 {
                 return mps;
             }
         }
         let lps = select_qe ^ (interval < qe);
         let next = if lps {
-            state >> 24
+            context_state >> 24
         } else {
-            (state >> 17) & 0x7f
+            (context_state >> 17) & 0x7f
         };
-        self.contexts.states[context] = PROBABILITY_STATES[next as usize];
-        self.renorm();
+        // SAFETY: both transition fields hold a 7-bit state index in 0..94.
+        unsafe {
+            *self.contexts.states.get_unchecked_mut(context) =
+                *PROBABILITY_STATES.get_unchecked(next as usize);
+        }
+        self.renorm_hot(state);
         mps ^ lps
     }
 
-    #[inline]
-    fn renorm(&mut self) {
-        let shift = self.a.leading_zeros() - 16;
-        self.a <<= shift;
-        let available = self.ct - shift as i32;
+    #[inline(always)]
+    fn renorm_hot(&self, state: &mut MqDecoderState) {
+        let shift = state.a.leading_zeros() - 16;
+        state.a <<= shift;
+        let available = state.ct - shift as i32;
         if available >= 0 {
-            self.c <<= shift;
-            self.ct = available;
+            state.c <<= shift;
+            state.ct = available;
         } else {
-            self.refill(shift);
+            refill_state(self.data, state, shift);
         }
     }
+}
 
-    #[inline(never)]
-    fn refill(&mut self, mut remaining: u32) {
-        while remaining > self.ct as u32 {
-            self.c <<= self.ct;
-            remaining -= self.ct as u32;
-            self.byte_in();
-        }
-        self.c <<= remaining;
-        self.ct -= remaining as i32;
+#[inline(never)]
+fn refill_state(data: &[u8], state: &mut MqDecoderState, mut remaining: u32) {
+    while remaining > state.ct as u32 {
+        state.c <<= state.ct;
+        remaining -= state.ct as u32;
+        byte_in_state(data, state);
     }
+    state.c <<= remaining;
+    state.ct -= remaining as i32;
+}
 
-    fn byte_in(&mut self) {
-        // Without an FF prefix, four ordinary bytes can enter C together.
-        if self.current_byte != 0xff {
-            if let Some(bytes) = self
-                .data
-                .get(self.position..)
-                .and_then(|s| s.first_chunk::<4>())
-            {
-                let word = u32::from_be_bytes(*bytes);
-                let inverted = !word;
-                if inverted.wrapping_sub(0x0101_0101) & word & 0x8080_8080 == 0 {
-                    self.c += u64::from(word) << 16;
-                    self.position += 4;
-                    self.current_byte = bytes[3];
-                    self.ct = 32;
-                    return;
-                }
+#[inline]
+fn byte_in_state(data: &[u8], state: &mut MqDecoderState) {
+    // Without an FF prefix, four ordinary bytes can enter C together.
+    if state.current_byte != 0xff {
+        if let Some(bytes) = data
+            .get(state.position..)
+            .and_then(|s| s.first_chunk::<4>())
+        {
+            let word = u32::from_be_bytes(*bytes);
+            let inverted = !word;
+            if inverted.wrapping_sub(0x0101_0101) & word & 0x8080_8080 == 0 {
+                state.c += u64::from(word) << 16;
+                state.position += 4;
+                state.current_byte = bytes[3];
+                state.ct = 32;
+                return;
             }
         }
-        let next = self.data.get(self.position).copied().unwrap_or(0xff);
-        if self.current_byte == 0xff && next > 0x8f {
-            self.c += 0xff00u64 << 32;
-            self.ct = 8;
-        } else {
-            let stuffed = u32::from(self.current_byte == 0xff);
-            self.position += 1;
-            self.current_byte = next;
-            self.c += u64::from(next) << (40 + stuffed);
-            self.ct = 8 - stuffed as i32;
-        }
+    }
+    let next = data.get(state.position).copied().unwrap_or(0xff);
+    if state.current_byte == 0xff && next > 0x8f {
+        state.c += 0xff00u64 << 32;
+        state.ct = 8;
+    } else {
+        let stuffed = u32::from(state.current_byte == 0xff);
+        state.position += 1;
+        state.current_byte = next;
+        state.c += u64::from(next) << (40 + stuffed);
+        state.ct = 8 - stuffed as i32;
     }
 }
 

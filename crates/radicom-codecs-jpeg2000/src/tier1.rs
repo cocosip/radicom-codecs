@@ -4,7 +4,7 @@
 //! contexts from the same significance and sign rules.
 
 use crate::geometry::CodeBlockPass;
-use crate::mq::{MqDecoder, MqEncoder};
+use crate::mq::{MqDecoder, MqDecoderState, MqEncoder, MqEncoderState};
 
 const FRACTIONAL_BITS: i32 = 6;
 
@@ -189,7 +189,7 @@ const fn stripe_neighbors(flags: u32) -> u32 {
         | ((flags >> 1) & 0x80)
 }
 
-#[inline]
+#[inline(always)]
 fn stripe_sign_context(
     data: &[[i32; 4]],
     flags: u32,
@@ -198,24 +198,27 @@ fn stripe_sign_context(
     row: usize,
 ) -> (u8, bool) {
     let significance = stripe_cardinal(flags >> (row * 3));
+    // SAFETY: the encoder pads every code block with one column on each side
+    // and two rows above and below, and callers pass an interior index/row.
     let north = if row == 0 {
-        data[index - stride][3]
+        unsafe { data.get_unchecked(index - stride)[3] }
     } else {
-        data[index][row - 1]
+        unsafe { data.get_unchecked(index)[row - 1] }
     };
     let south = if row == 3 {
-        data[index + stride][0]
+        unsafe { data.get_unchecked(index + stride)[0] }
     } else {
-        data[index][row + 1]
+        unsafe { data.get_unchecked(index)[row + 1] }
     };
     let signs = u32::from(north < 0)
         | (u32::from(south < 0) << 1)
-        | (u32::from(data[index - 1][row] < 0) << 2)
-        | (u32::from(data[index + 1][row] < 0) << 3);
-    SIGN_CONTEXTS[(significance | ((signs & significance) << 4)) as usize]
+        | (u32::from(unsafe { data.get_unchecked(index - 1)[row] } < 0) << 2)
+        | (u32::from(unsafe { data.get_unchecked(index + 1)[row] } < 0) << 3);
+    // SAFETY: both fields are four-bit masks, so the combined index is < 256.
+    unsafe { *SIGN_CONTEXTS.get_unchecked((significance | ((signs & significance) << 4)) as usize) }
 }
 
-#[inline]
+#[inline(always)]
 fn mark_stripe_significant<T>(
     flags: &mut [T],
     stride: usize,
@@ -227,20 +230,28 @@ fn mark_stripe_significant<T>(
     T: Copy + From<u8> + std::ops::BitOrAssign + std::ops::Shl<usize, Output = T>,
 {
     let shift = row * 3;
-    flags[index] |= mask << (4 + shift);
-    flags[index - 1] |= mask << (5 + shift);
-    flags[index + 1] |= mask << (3 + shift);
+    // SAFETY: every caller passes an interior stripe index inside the padded
+    // flag grid; the same padding guarantees the neighbour slots below.
+    unsafe {
+        *flags.get_unchecked_mut(index) |= mask << (4 + shift);
+        *flags.get_unchecked_mut(index - 1) |= mask << (5 + shift);
+        *flags.get_unchecked_mut(index + 1) |= mask << (3 + shift);
+    }
     if row == 0 && style & 0x08 == 0 {
         let north = index - stride;
-        flags[north - 1] |= T::from(1) << 17;
-        flags[north] |= mask << 16;
-        flags[north + 1] |= T::from(1) << 15;
+        unsafe {
+            *flags.get_unchecked_mut(north - 1) |= T::from(1) << 17;
+            *flags.get_unchecked_mut(north) |= mask << 16;
+            *flags.get_unchecked_mut(north + 1) |= T::from(1) << 15;
+        }
     }
     if row == 3 {
         let south = index + stride;
-        flags[south - 1] |= T::from(4);
-        flags[south] |= mask << 1;
-        flags[south + 1] |= T::from(1);
+        unsafe {
+            *flags.get_unchecked_mut(south - 1) |= T::from(4);
+            *flags.get_unchecked_mut(south) |= mask << 1;
+            *flags.get_unchecked_mut(south + 1) |= T::from(1);
+        }
     }
 }
 
@@ -337,6 +348,7 @@ impl Tier1Encoder {
     }
 
     fn run(&mut self, pass_count: i32, weight: &PassWeight) -> (Vec<u8>, Vec<CodeBlockPass>) {
+        let mut mq_state = self.mq.state();
         let mut passes = Vec::with_capacity(pass_count as usize);
         let mut cumulative_distortion = 0.0f64;
         let mut pass = 0;
@@ -344,9 +356,9 @@ impl Tier1Encoder {
         while self.bit_plane >= 0 && pass < pass_count {
             self.nmsedec = 0;
             match pass_type {
-                0 => self.encode_sigpass(),
-                1 => self.encode_refpass(),
-                _ => self.encode_cleanup(),
+                0 => self.encode_sigpass(&mut mq_state),
+                1 => self.encode_refpass(&mut mq_state),
+                _ => self.encode_cleanup(&mut mq_state),
             }
             if self.style & 0x02 != 0 {
                 self.mq.reset_contexts();
@@ -372,6 +384,7 @@ impl Tier1Encoder {
                 pass_type += 1;
             }
         }
+        self.mq.restore_state(mq_state);
         let data = self.mq.flush();
         // The terminated final pass reports the flushed byte count; every
         // earlier pass keeps its +3 MQ margin.
@@ -399,25 +412,26 @@ impl Tier1Encoder {
         (data, passes)
     }
 
-    fn encode_sigpass(&mut self) {
+    fn encode_sigpass(&mut self, state: &mut MqEncoderState) {
         for stripe in 0..self.height.div_ceil(4) {
             let rows = (self.height - stripe * 4).min(4);
             let first = self.index(0, stripe);
             if rows == 4 {
                 for index in first..first + self.width {
-                    let flags = self.flags[index];
+                    // SAFETY: `index` walks the padded interior columns of one stripe.
+                    let flags = unsafe { *self.flags.get_unchecked(index) };
                     if flags == 0 || flags & STRIPE_SIG == STRIPE_SIG {
                         continue;
                     }
-                    self.sig_sample(index, 0);
-                    self.sig_sample(index, 1);
-                    self.sig_sample(index, 2);
-                    self.sig_sample(index, 3);
+                    self.sig_sample(index, 0, state);
+                    self.sig_sample(index, 1, state);
+                    self.sig_sample(index, 2, state);
+                    self.sig_sample(index, 3, state);
                 }
             } else {
                 for index in first..first + self.width {
                     for row in 0..rows {
-                        self.sig_sample(index, row);
+                        self.sig_sample(index, row, state);
                     }
                 }
             }
@@ -425,24 +439,26 @@ impl Tier1Encoder {
     }
 
     #[inline(always)]
-    fn sig_sample(&mut self, index: usize, row: usize) {
+    fn sig_sample(&mut self, index: usize, row: usize, state: &mut MqEncoderState) {
         let shift = row * 3;
-        let neighbors = self.flags[index] >> shift;
+        // SAFETY: `index` and `row` address an interior sample of a stripe.
+        let neighbors = unsafe { *self.flags.get_unchecked(index) } >> shift;
         if neighbors & 0x10 != 0 || neighbors & NEIGHBORS == 0 {
             return;
         }
         let significant = self.magnitude_bit(index, row);
-        self.mq.encode(
+        self.mq.encode_hot(
+            state,
             significant,
             usize::from(self.zero_contexts[(neighbors & 511) as usize]),
         );
-        self.flags[index] |= 1 << (18 + shift);
+        unsafe { *self.flags.get_unchecked_mut(index) |= 1 << (18 + shift) };
         if significant {
-            self.set_significant(index, row, false);
+            self.set_significant(index, row, false, state);
         }
     }
 
-    fn encode_refpass(&mut self) {
+    fn encode_refpass(&mut self, state: &mut MqEncoderState) {
         let bpno = self.bit_plane - FRACTIONAL_BITS;
         let nmsedec = if bpno == 0 {
             &LUT_NMSEDEC_REF0
@@ -464,7 +480,8 @@ impl Tier1Encoder {
             while candidates != 0 {
                 let row = (candidates.trailing_zeros() - 4) as usize / 3;
                 candidates &= candidates - 1;
-                let value = data[row].unsigned_abs();
+                // SAFETY: a set candidate bit is always one of the four rows.
+                let value = unsafe { data.get_unchecked(row) }.unsigned_abs();
                 let row_flags = *flags >> (row * 3);
                 let context = if row_flags & (1 << 19) != 0 {
                     CTX_MAG + 2
@@ -472,37 +489,40 @@ impl Tier1Encoder {
                     CTX_MAG + usize::from(row_flags & NEIGHBORS != 0)
                 };
                 self.nmsedec += i32::from(nmsedec[((value >> bpno) & 127) as usize]);
-                self.mq.encode(value & (1 << shift) != 0, context);
+                self.mq
+                    .encode_hot(state, value & (1 << shift) != 0, context);
             }
             *flags |= refined;
         }
     }
 
-    fn encode_cleanup(&mut self) {
+    fn encode_cleanup(&mut self, state: &mut MqEncoderState) {
         for stripe in 0..self.height.div_ceil(4) {
             let rows = (self.height - stripe * 4).min(4);
             let valid = STRIPE_SIG & ((1 << (rows * 3 + 2)) - 1);
             let full = rows == 4;
             let first = self.index(0, stripe);
             for index in first..first + self.width {
-                let flags = self.flags[index];
+                // SAFETY: `index` walks the padded interior columns of one stripe.
+                let flags = unsafe { *self.flags.get_unchecked(index) };
                 let mut candidates = !(flags | (flags >> 14)) & valid;
                 if candidates == 0 {
-                    self.flags[index] = flags & !STRIPE_VIS;
+                    unsafe { *self.flags.get_unchecked_mut(index) = flags & !STRIPE_VIS };
                     continue;
                 }
                 if full && flags == 0 {
-                    let column = self.data[index];
+                    // SAFETY: `index` walks the padded interior columns of one stripe.
+                    let column = unsafe { self.data.get_unchecked(index) };
                     let run = column
                         .iter()
                         .position(|v| v.unsigned_abs() & (1 << self.bit_plane) != 0);
-                    self.mq.encode(run.is_some(), CTX_RUN);
+                    self.mq.encode_hot(state, run.is_some(), CTX_RUN);
                     let Some(row) = run else {
                         continue;
                     };
-                    self.mq.encode(row & 2 != 0, CTX_UNIFORM);
-                    self.mq.encode(row & 1 != 0, CTX_UNIFORM);
-                    self.set_significant(index, row, self.style & 0x20 != 0);
+                    self.mq.encode_hot(state, row & 2 != 0, CTX_UNIFORM);
+                    self.mq.encode_hot(state, row & 1 != 0, CTX_UNIFORM);
+                    self.set_significant(index, row, self.style & 0x20 != 0, state);
                     candidates &= valid << ((row + 1) * 3);
                 }
                 while candidates != 0 {
@@ -510,34 +530,56 @@ impl Tier1Encoder {
                     let row = offset / 3;
                     candidates &= candidates - 1;
                     let significant = self.magnitude_bit(index, row);
-                    let pattern = ((self.flags[index] >> offset) & 511) as usize;
-                    self.mq
-                        .encode(significant, usize::from(self.zero_contexts[pattern]));
+                    let pattern =
+                        ((unsafe { *self.flags.get_unchecked(index) } >> offset) & 511) as usize;
+                    self.mq.encode_hot(
+                        state,
+                        significant,
+                        usize::from(self.zero_contexts[pattern]),
+                    );
                     if significant {
-                        self.set_significant(index, row, self.style & 0x20 != 0);
+                        self.set_significant(index, row, self.style & 0x20 != 0, state);
                     }
                 }
-                self.flags[index] &= !STRIPE_VIS;
+                unsafe { *self.flags.get_unchecked_mut(index) &= !STRIPE_VIS };
             }
         }
     }
 
-    fn set_significant(&mut self, index: usize, row: usize, uniform_sign: bool) {
-        let data = self.data[index][row];
+    #[inline(always)]
+    fn set_significant(
+        &mut self,
+        index: usize,
+        row: usize,
+        uniform_sign: bool,
+        state: &mut MqEncoderState,
+    ) {
+        // SAFETY: `index` and `row` address an interior sample of a stripe.
+        let data = unsafe { *self.data.get_unchecked(index).get_unchecked(row) };
         self.nmsedec += nmsedec_sig(data.unsigned_abs(), self.bit_plane - FRACTIONAL_BITS);
         let negative = data < 0;
         if uniform_sign {
-            self.mq.encode(negative, CTX_UNIFORM);
+            self.mq.encode_hot(state, negative, CTX_UNIFORM);
         } else {
-            let (context, prediction) =
-                stripe_sign_context(&self.data, self.flags[index], self.stride, index, row);
-            self.mq.encode(negative ^ prediction, usize::from(context));
+            let (context, prediction) = stripe_sign_context(
+                &self.data,
+                unsafe { *self.flags.get_unchecked(index) },
+                self.stride,
+                index,
+                row,
+            );
+            self.mq
+                .encode_hot(state, negative ^ prediction, usize::from(context));
         }
         mark_stripe_significant(&mut self.flags, self.stride, index, row, self.style, 1);
     }
 
+    #[inline(always)]
     fn magnitude_bit(&self, index: usize, row: usize) -> bool {
-        self.data[index][row].unsigned_abs() & (1 << self.bit_plane) != 0
+        // SAFETY: `index` and `row` address an interior sample of a stripe.
+        unsafe { self.data.get_unchecked(index).get_unchecked(row) }.unsigned_abs()
+            & (1 << self.bit_plane)
+            != 0
     }
 }
 
@@ -621,6 +663,7 @@ impl Tier1Decoder {
     fn run(&mut self, bytes: &[u8], total_passes: u32, max_bit_plane: i32) {
         self.bit_plane = max_bit_plane;
         let mut mq = MqDecoder::new(bytes);
+        let mut mq_state = mq.state();
         let mut raw = RawBitReader::new(bytes);
         let mut pass_type = 2;
         for _ in 0..total_passes {
@@ -629,11 +672,11 @@ impl Tier1Decoder {
             }
             let lazy = self.is_lazy_pass(max_bit_plane, pass_type);
             match pass_type {
-                0 if lazy => self.decode_sigpass::<true>(&mut mq, &mut raw),
-                0 => self.decode_sigpass::<false>(&mut mq, &mut raw),
-                1 if lazy => self.decode_refpass::<true>(&mut mq, &mut raw),
-                1 => self.decode_refpass::<false>(&mut mq, &mut raw),
-                _ => self.decode_cleanup(&mut mq),
+                0 if lazy => self.decode_sigpass::<true>(&mut mq, &mut mq_state, &mut raw),
+                0 => self.decode_sigpass::<false>(&mut mq, &mut mq_state, &mut raw),
+                1 if lazy => self.decode_refpass::<true>(&mut mq, &mut mq_state, &mut raw),
+                1 => self.decode_refpass::<false>(&mut mq, &mut mq_state, &mut raw),
+                _ => self.decode_cleanup(&mut mq, &mut mq_state),
             }
             if self.style & 0x02 != 0 && !lazy {
                 mq.contexts_mut().reset();
@@ -658,6 +701,7 @@ impl Tier1Decoder {
     fn decode_sigpass<const LAZY: bool>(
         &mut self,
         mq: &mut MqDecoder<'_>,
+        state: &mut MqDecoderState,
         raw: &mut RawBitReader<'_>,
     ) {
         for stripe in 0..self.height.div_ceil(4) {
@@ -665,7 +709,8 @@ impl Tier1Decoder {
             let valid = STRIPE_SIG & ((1 << (rows * 3 + 2)) - 1);
             let first = self.index(0, stripe);
             for index in first..first + self.width {
-                let flags = self.flags[index] as u32;
+                // SAFETY: `index` walks the padded interior columns of one stripe.
+                let flags = unsafe { *self.flags.get_unchecked(index) } as u32;
                 let eligible = valid & !flags;
                 if flags == 0 || eligible == 0 {
                     continue;
@@ -678,19 +723,22 @@ impl Tier1Decoder {
                     let center = candidates & candidates.wrapping_neg();
                     let shift = center.trailing_zeros() - 4;
                     candidates ^= center;
-                    let neighbors = self.flags[index] as u32 >> shift;
+                    let neighbors = unsafe { *self.flags.get_unchecked(index) } as u32 >> shift;
                     let significant = if LAZY {
                         raw.read_bit()
                     } else {
-                        mq.decode(usize::from(self.zero_contexts[(neighbors & 511) as usize]))
+                        mq.decode_hot(
+                            state,
+                            usize::from(self.zero_contexts[(neighbors & 511) as usize]),
+                        )
                     };
-                    self.flags[index] |= u64::from(center << 14);
+                    unsafe { *self.flags.get_unchecked_mut(index) |= u64::from(center << 14) };
                     if significant {
                         let row = (shift / 3) as usize;
                         if LAZY {
                             self.set_significant_value(index, row, raw.read_bit());
                         } else {
-                            self.set_significant_mq(index, row, mq, false);
+                            self.set_significant_mq(index, row, mq, state, false);
                         }
                         // The new significant sample can activate the next row in this column.
                         candidates |= eligible & (center << 3);
@@ -703,6 +751,7 @@ impl Tier1Decoder {
     fn decode_refpass<const LAZY: bool>(
         &mut self,
         mq: &mut MqDecoder<'_>,
+        state: &mut MqDecoderState,
         raw: &mut RawBitReader<'_>,
     ) {
         let half = (1i32 << self.bit_plane) >> 1;
@@ -715,7 +764,7 @@ impl Tier1Decoder {
             let significance = *flags as u32;
             if !LAZY && (significance >> 15) & STRIPE_SIG == STRIPE_SIG {
                 for sample in column {
-                    let bit = mq.decode(CTX_MAG + 2);
+                    let bit = mq.decode_hot(state, CTX_MAG + 2);
                     *sample += if (*sample < 0) ^ bit { half } else { -half };
                 }
                 continue;
@@ -734,71 +783,82 @@ impl Tier1Decoder {
                     } else {
                         CTX_MAG + usize::from(row_flags & NEIGHBORS != 0)
                     };
-                    mq.decode(context)
+                    mq.decode_hot(state, context)
                 };
-                let sample = &mut column[row];
+                // SAFETY: a set candidate bit always names one of the four rows.
+                let sample = unsafe { column.get_unchecked_mut(row) };
                 *sample += if (*sample < 0) ^ bit { half } else { -half };
             }
             *flags |= u64::from(refined);
         }
     }
 
-    fn decode_cleanup(&mut self, mq: &mut MqDecoder<'_>) {
+    fn decode_cleanup(&mut self, mq: &mut MqDecoder<'_>, state: &mut MqDecoderState) {
         let uniform_sign = self.style & 0x20 != 0;
         for stripe in 0..self.height.div_ceil(4) {
             let rows = (self.height - stripe * 4).min(4);
             let valid = STRIPE_SIG & ((1 << (rows * 3 + 2)) - 1);
             let first = self.index(0, stripe);
             for index in first..first + self.width {
-                let flags = self.flags[index] as u32;
+                // SAFETY: `index` walks the padded interior columns of one stripe.
+                let flags = unsafe { *self.flags.get_unchecked(index) } as u32;
                 let mut candidates = !(flags | (flags >> 14)) & valid;
                 if rows == 4 && flags == 0 {
-                    if !mq.decode(CTX_RUN) {
+                    if !mq.decode_hot(state, CTX_RUN) {
                         continue;
                     }
-                    let row = (usize::from(mq.decode(CTX_UNIFORM)) << 1)
-                        | usize::from(mq.decode(CTX_UNIFORM));
-                    self.set_significant_mq(index, row, mq, uniform_sign);
+                    let row = (usize::from(mq.decode_hot(state, CTX_UNIFORM)) << 1)
+                        | usize::from(mq.decode_hot(state, CTX_UNIFORM));
+                    self.set_significant_mq(index, row, mq, state, uniform_sign);
                     candidates &= valid << ((row + 1) * 3);
                 }
                 while candidates != 0 {
                     let shift = candidates.trailing_zeros() as usize - 4;
                     candidates &= candidates - 1;
-                    let pattern = ((self.flags[index] >> shift) & 511) as usize;
-                    if mq.decode(usize::from(self.zero_contexts[pattern])) {
-                        self.set_significant_mq(index, shift / 3, mq, uniform_sign);
+                    let pattern =
+                        ((unsafe { *self.flags.get_unchecked(index) } >> shift) & 511) as usize;
+                    if mq.decode_hot(state, usize::from(self.zero_contexts[pattern])) {
+                        self.set_significant_mq(index, shift / 3, mq, state, uniform_sign);
                     }
                 }
-                self.flags[index] &= !u64::from(STRIPE_VIS);
+                unsafe { *self.flags.get_unchecked_mut(index) &= !u64::from(STRIPE_VIS) };
             }
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn set_significant_mq(
         &mut self,
         index: usize,
         row: usize,
         mq: &mut MqDecoder<'_>,
+        state: &mut MqDecoderState,
         uniform_sign: bool,
     ) {
         let sign = if uniform_sign {
-            mq.decode(CTX_UNIFORM)
+            mq.decode_hot(state, CTX_UNIFORM)
         } else {
-            let flags = self.flags[index] >> (row * 3);
+            // SAFETY: `index` and `row` address an interior sample of a stripe.
+            let flags = unsafe { *self.flags.get_unchecked(index) } >> (row * 3);
             let significance = stripe_cardinal(flags as u32);
             let signs = stripe_cardinal((flags >> 32) as u32);
-            let (context, prediction) = SIGN_CONTEXTS[(significance | (signs << 4)) as usize];
-            mq.decode(usize::from(context)) ^ prediction
+            // SAFETY: both masks are four bits, so the combined index is < 256.
+            let (context, prediction) =
+                unsafe { *SIGN_CONTEXTS.get_unchecked((significance | (signs << 4)) as usize) };
+            mq.decode_hot(state, usize::from(context)) ^ prediction
         };
         self.set_significant_value(index, row, sign);
     }
 
-    #[inline]
+    #[inline(always)]
     fn set_significant_value(&mut self, index: usize, row: usize, sign_bit: bool) {
         let one = 1i32 << self.bit_plane;
         let value = one | (one >> 1);
-        self.data[index][row] = if sign_bit { -value } else { value };
+        // SAFETY: `index` and `row` address an interior sample of a stripe.
+        unsafe {
+            *self.data.get_unchecked_mut(index).get_unchecked_mut(row) =
+                if sign_bit { -value } else { value };
+        }
         let mask = 1 | (u64::from(sign_bit) << 32);
         mark_stripe_significant(&mut self.flags, self.stride, index, row, self.style, mask);
     }
