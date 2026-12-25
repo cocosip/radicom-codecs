@@ -320,6 +320,214 @@ pub(crate) fn ybr422_to_rgb<T: DecodedSample + Into<u16>>(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+type ShuffleMasks256 = [[[u8; 32]; 3]; 3];
+
+#[cfg(target_arch = "x86_64")]
+fn widen_shuffle_masks(masks: ShuffleMasks) -> ShuffleMasks256 {
+    std::array::from_fn(|channel| {
+        std::array::from_fn(|register| {
+            let source = &masks[channel][register];
+            let mut wide = [0u8; 32];
+            wide[..16].copy_from_slice(source);
+            wide[16..].copy_from_slice(source);
+            wide
+        })
+    })
+}
+
+/// Byte-output 4:2:2 conversion with architecture-specific SIMD kernels.
+#[inline]
+pub(crate) fn ybr422_to_rgb_bytes(samples: &mut [u8], width: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd_available() {
+        // SAFETY: The detected feature enables the 16-pixel pair kernel.
+        unsafe {
+            ybr422_to_rgb_bytes_avx2(samples, width);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon::ybr422_to_rgb_bytes_neon(samples, width);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    ybr422_to_rgb(samples, width, 8);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn ybr422_to_rgb_bytes_avx2(samples: &mut [u8], width: usize) {
+    use std::arch::x86_64::*;
+    let row_len = width * 3;
+    if row_len < 3 {
+        return;
+    }
+    let (unpack, pack) = rgb_shuffle_masks();
+    let unpack = widen_shuffle_masks(unpack);
+    let pack = widen_shuffle_masks(pack);
+    let join = |low: __m128i, high: __m128i| {
+        _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(low), high)
+    };
+    let boundary_left = |row0: u16, row1: u16| {
+        join(
+            _mm_cvtsi32_si128(i32::from(row0)),
+            _mm_cvtsi32_si128(i32::from(row1)),
+        )
+    };
+    let boundary_right = |row0: u16, row1: u16| {
+        join(
+            _mm_slli_si128::<14>(_mm_cvtsi32_si128(i32::from(row0))),
+            _mm_slli_si128::<14>(_mm_cvtsi32_si128(i32::from(row1))),
+        )
+    };
+    let interpolate = |values: __m256i, left: __m256i, right: __m256i| {
+        let previous = _mm256_or_si256(_mm256_slli_si256::<2>(values), left);
+        let next = _mm256_or_si256(_mm256_srli_si256::<2>(values), right);
+        let adjacent = _mm256_blend_epi16::<0xaa>(previous, next);
+        let bias = _mm256_set1_epi32(0x0002_0001);
+        let three_times = _mm256_add_epi16(values, _mm256_slli_epi16::<1>(values));
+        _mm256_srli_epi16::<2>(_mm256_add_epi16(
+            _mm256_add_epi16(three_times, adjacent),
+            bias,
+        ))
+    };
+    let chunks = row_len / 24;
+    let rows = samples.len() / row_len;
+    let pairs = rows / 2;
+    for pair in 0..pairs {
+        let base = pair * 2 * row_len;
+        let (first, rest) = samples[base..].split_at_mut(row_len);
+        let second = &mut rest[..row_len];
+        let first_ptr = first.as_mut_ptr();
+        let second_ptr = second.as_mut_ptr();
+        let mut previous0 = (u16::from(first[1]), u16::from(first[2]));
+        let mut previous1 = (u16::from(second[1]), u16::from(second[2]));
+        let mut offset = 0usize;
+        for _ in 0..chunks {
+            let next = if offset + 24 < row_len {
+                offset + 24
+            } else {
+                offset + 18
+            };
+            let next_cb0 = u16::from(first[next + 1]);
+            let next_cr0 = u16::from(first[next + 2]);
+            let next_cb1 = u16::from(second[next + 1]);
+            let next_cr1 = u16::from(second[next + 2]);
+            let last0 = (u16::from(first[offset + 19]), u16::from(first[offset + 20]));
+            let last1 = (
+                u16::from(second[offset + 19]),
+                u16::from(second[offset + 20]),
+            );
+            // SAFETY: Each row has a full 24-byte chunk at `offset`.
+            unsafe {
+                let block0 = first_ptr.add(offset);
+                let block1 = second_ptr.add(offset);
+                let zero = _mm_setzero_si128();
+                let input: [__m256i; 3] = std::array::from_fn(|i| {
+                    let low = _mm_unpacklo_epi8(_mm_loadl_epi64(block0.add(i * 8).cast()), zero);
+                    let high = _mm_unpacklo_epi8(_mm_loadl_epi64(block1.add(i * 8).cast()), zero);
+                    join(low, high)
+                });
+                let y = shuffle_rgb_256(input, &unpack[0]);
+                let cb = interpolate(
+                    shuffle_rgb_256(input, &unpack[1]),
+                    boundary_left(previous0.0, previous1.0),
+                    boundary_right(next_cb0, next_cb1),
+                );
+                let cr = interpolate(
+                    shuffle_rgb_256(input, &unpack[2]),
+                    boundary_left(previous0.1, previous1.1),
+                    boundary_right(next_cr0, next_cr1),
+                );
+                let channels = ybr_to_rgb_lanes_256(y, cb, cr, 128, 255);
+                for (i, masks) in pack.iter().enumerate() {
+                    let pixels = shuffle_rgb_256(channels, masks);
+                    let low = _mm256_castsi256_si128(pixels);
+                    let high = _mm256_extracti128_si256::<1>(pixels);
+                    _mm_storel_epi64(block0.add(i * 8).cast(), _mm_packus_epi16(low, low));
+                    _mm_storel_epi64(block1.add(i * 8).cast(), _mm_packus_epi16(high, high));
+                }
+            }
+            previous0 = last0;
+            previous1 = last1;
+            offset += 24;
+        }
+        convert_422_tail(&mut first[offset..], Some(previous0), 128, 255);
+        convert_422_tail(&mut second[offset..], Some(previous1), 128, 255);
+    }
+    let paired_end = pairs * 2 * row_len;
+    if paired_end < samples.len() {
+        ybr422_to_rgb(&mut samples[paired_end..], width, 8);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn shuffle_rgb_256(
+    input: [std::arch::x86_64::__m256i; 3],
+    masks: &[[u8; 32]; 3],
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    // SAFETY: Each mask contains exactly 32 bytes.
+    unsafe {
+        let a = _mm256_shuffle_epi8(input[0], _mm256_loadu_si256(masks[0].as_ptr().cast()));
+        let b = _mm256_shuffle_epi8(input[1], _mm256_loadu_si256(masks[1].as_ptr().cast()));
+        let c = _mm256_shuffle_epi8(input[2], _mm256_loadu_si256(masks[2].as_ptr().cast()));
+        _mm256_or_si256(_mm256_or_si256(a, b), c)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn ybr_to_rgb_lanes_256(
+    y: std::arch::x86_64::__m256i,
+    cb: std::arch::x86_64::__m256i,
+    cr: std::arch::x86_64::__m256i,
+    center: i32,
+    max: i32,
+) -> [std::arch::x86_64::__m256i; 3] {
+    use std::arch::x86_64::*;
+    let center_vec = _mm256_set1_epi16(center as i16);
+    let max_vec = _mm256_set1_epi16(max as i16);
+    let add = _mm256_add_epi16;
+    let sub = _mm256_sub_epi16;
+    let cb = sub(cb, center_vec);
+    let cr = sub(cr, center_vec);
+    let red_factor = _mm256_set1_epi16((91881i32 - 65536) as i16);
+    let red_round = _mm256_srli_epi16::<15>(_mm256_mullo_epi16(cr, red_factor));
+    let red = add(cr, add(_mm256_mulhi_epi16(cr, red_factor), red_round));
+    let blue = add(
+        _mm256_slli_epi16::<1>(cb),
+        _mm256_mulhrs_epi16(cb, _mm256_set1_epi16(((116130i32 - 2 * 65536) / 2) as i16)),
+    );
+    let green_factors = _mm256_setr_epi16(
+        -22554, 18734, -22554, 18734, -22554, 18734, -22554, 18734, -22554, 18734, -22554, 18734,
+        -22554, 18734, -22554, 18734,
+    );
+    let green_half = |pairs| {
+        _mm256_srai_epi32::<16>(_mm256_add_epi32(
+            _mm256_madd_epi16(pairs, green_factors),
+            _mm256_set1_epi32(32768),
+        ))
+    };
+    let green = sub(
+        _mm256_packs_epi32(
+            green_half(_mm256_unpacklo_epi16(cb, cr)),
+            green_half(_mm256_unpackhi_epi16(cb, cr)),
+        ),
+        cr,
+    );
+    [red, green, blue].map(|delta| {
+        _mm256_max_epi16(
+            _mm256_min_epi16(add(y, delta), max_vec),
+            _mm256_setzero_si256(),
+        )
+    })
+}
+
 fn convert_422_tail<T: DecodedSample + Into<u16>>(
     row: &mut [T],
     mut previous: Option<(u16, u16)>,
@@ -523,6 +731,25 @@ mod tests {
                 }
                 ybr422_to_rgb(&mut actual, width, precision);
                 assert_eq!(actual, expected, "{width} columns at {precision} bits");
+            }
+        }
+    }
+
+    #[test]
+    fn ybr422_byte_pair_kernel_matches_generic_conversion() {
+        for width in [5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 95, 96, 97, 128, 129] {
+            for rows in [1, 2, 3, 4, 5] {
+                let mut actual: Vec<u8> = (0..width * rows * 3)
+                    .map(|i| {
+                        let x = (i / 3) % width;
+                        let index = if i % 3 == 0 { i } else { i - 3 * (x % 2) };
+                        ((index * 379 + (index / 7) * 11) & 255) as u8
+                    })
+                    .collect();
+                let mut expected = actual.clone();
+                ybr422_to_rgb(&mut expected, width, 8);
+                ybr422_to_rgb_bytes(&mut actual, width);
+                assert_eq!(actual, expected, "width={width} rows={rows}");
             }
         }
     }

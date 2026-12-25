@@ -279,6 +279,55 @@ pub(super) fn ybr422_to_rgb_neon<T: DecodedSample + Into<u16>>(
     }
 }
 
+/// Byte-output 4:2:2 conversion for AArch64. LD3/ST3 deinterleave and
+/// interleave the 24-byte pixel groups in one instruction, mirroring the
+/// paired-row AVX2 byte kernel's work on this 128-bit SIMD architecture.
+pub(super) fn ybr422_to_rgb_bytes_neon(samples: &mut [u8], width: usize) {
+    let row_len = width * 3;
+    if row_len < 3 {
+        return;
+    }
+    // Bias 1 for even pixels, 2 for odd ones.
+    let bias = unsafe { vld1q_u16([1u16, 2, 1, 2, 1, 2, 1, 2].as_ptr()) };
+    for row in samples.chunks_exact_mut(row_len) {
+        let mut previous = (u16::from(row[1]), u16::from(row[2]));
+        let mut offset = 0;
+        while offset + 24 <= row.len() {
+            // The final chunk reuses its sixth chroma sample as the right
+            // neighbour, matching the scalar edge rule.
+            let next = if offset + 24 < row.len() {
+                offset + 24
+            } else {
+                offset + 18
+            };
+            let cb_next = u16::from(row[next + 1]);
+            let cr_next = u16::from(row[next + 2]);
+            let last = (u16::from(row[offset + 19]), u16::from(row[offset + 20]));
+            // SAFETY: The loop bounds leave room for 24 read/write bytes, and
+            // LD3/ST3 touch exactly those 24 bytes.
+            unsafe {
+                let block = row.as_mut_ptr().add(offset);
+                let pixels = vld3_u8(block);
+                let y = vmovl_u8(pixels.0);
+                let cb = interpolate_422(vmovl_u8(pixels.1), previous.0, cb_next, bias);
+                let cr = interpolate_422(vmovl_u8(pixels.2), previous.1, cr_next, bias);
+                let channels = ybr_to_rgb_lanes_neon(y, cb, cr, 128, 255);
+                vst3_u8(
+                    block,
+                    uint8x8x3_t(
+                        vqmovn_u16(channels[0]),
+                        vqmovn_u16(channels[1]),
+                        vqmovn_u16(channels[2]),
+                    ),
+                );
+            }
+            previous = last;
+            offset += 24;
+        }
+        convert_422_tail(&mut row[offset..], Some(previous), 128, 255);
+    }
+}
+
 /// Eight YCbCr pixels in 16-bit lanes to eight RGB pixels, the fixed-point
 /// arithmetic of `rgb_pixel` widened to a whole register.
 pub(super) unsafe fn ybr_to_rgb_lanes_neon(

@@ -921,7 +921,7 @@ impl SequentialFrame {
         }
         let (header, mut samples) = Self::decode_samples::<u8>(data, Some(expected), baseline)?;
         if header.sampling == [(2, 1), (1, 1), (1, 1)] && header.width.div_ceil(2) > 2 {
-            super::color::ybr422_to_rgb(&mut samples, header.width, 8);
+            super::color::ybr422_to_rgb_bytes(&mut samples, header.width);
             return Ok(samples);
         }
         // 4:4:4 needs no upsampling, so convert the byte samples in place
