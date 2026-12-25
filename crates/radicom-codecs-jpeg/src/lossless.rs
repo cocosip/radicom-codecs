@@ -752,9 +752,20 @@ fn decode_scan(
             .as_ref()
             .ok_or_else(|| format!("missing JPEG DC Huffman table {id}"))?;
         if stride == 1 {
-            // Amortize the larger table on long 15-bit scans, where common
-            // differences can take more than ten bits including the prefix.
-            if precision == 15 && samples.len() >= 65_536 {
+            if precision == 16 {
+                // Sixteen-bit scans have their most common large categories
+                // just beyond the 10-bit lookup; an 11-bit prefix covers them.
+                decode_shared_dc::<1, 11, 2048>(
+                    &mut bits,
+                    huffman,
+                    samples,
+                    width,
+                    precision,
+                    scan.predictor,
+                )?;
+            } else if precision == 15 && samples.len() >= 65_536 {
+                // Amortize the larger table on long 15-bit scans, where common
+                // differences can take more than ten bits including the prefix.
                 decode_shared_dc::<1, 12, 4096>(
                     &mut bits,
                     huffman,
@@ -959,8 +970,10 @@ fn decode_shared_dc<const N: usize, const PREFIX: u8, const ENTRIES: usize>(
                 left -= consumed;
             }
             bits.consume_prefix(available - left);
-            // Longer codes, the row tail and short windows near markers use the checked reader.
-            if index < row.len() && (left >= 24 || available < 24) {
+            // Refill leftover bits and keep using the fast loop. The checked
+            // reader handles longer codes, the row tail and short windows near
+            // markers.
+            if index < row.len() && (index + 1 >= row.len() || left == available) {
                 row[index] = read_difference(bits, huffman, &amplitudes, precision)? as u16;
                 index += 1;
             }
