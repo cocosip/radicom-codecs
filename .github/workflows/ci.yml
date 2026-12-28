@@ -22,15 +22,16 @@ concurrency:
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # ubuntu-24.04-arm is the GitHub-hosted AArch64 runner. It is the only
-        # place the NEON kernels in the JPEG and JPEG 2000 crates actually run,
-        # so it is a required member of this matrix, not an extra.
-        os: [ubuntu-latest, windows-latest, ubuntu-24.04-arm]
+        include:
+          - platform: linux x64
+            os: ubuntu-latest
+          - platform: windows x64
+            os: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -55,19 +56,36 @@ jobs:
       - name: Test (all features)
         run: cargo test --workspace --all-features
 
-      # AArch64 always has NEON, so the vector kernels hide the scalar paths on
-      # that machine. Re-run the codecs with the kill switch to keep the
-      # scalar code covered on the architecture that has a vector backend.
-      - name: Test (all features, JPEG 2000 vector kernels disabled)
-        if: runner.arch == 'ARM64'
-        run: cargo test --all-features -p radicom-codecs-jpeg2000 -p radicom-codecs
-        env:
-          RADICOM_J2K_SIMD: "0"
-
       - name: Docs
         run: cargo doc --workspace --all-features --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"
+
+  test-linux-arm64:
+    name: test (linux arm64)
+    # ubuntu-24.04-arm is the GitHub-hosted AArch64 runner: the only place the
+    # NEON kernels in the JPEG and JPEG 2000 crates actually execute.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test (default features)
+        run: cargo test --workspace
+
+      - name: Test (all features)
+        run: cargo test --workspace --all-features
+
+      # AArch64 always has NEON, so the vector kernels hide the scalar paths on
+      # that machine. Re-run the codecs with the kill switch to keep the
+      # scalar code covered on the architecture that has a vector backend.
+      - name: Test (all features, JPEG 2000 vector kernels disabled)
+        run: cargo test --all-features -p radicom-codecs-jpeg2000 -p radicom-codecs
+        env:
+          RADICOM_J2K_SIMD: "0"
 
   cross-check:
     name: cross-check (aarch64)
@@ -80,7 +98,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-unknown-linux-gnu
 
@@ -90,12 +108,12 @@ jobs:
         run: cargo check --workspace --all-features --all-targets --target aarch64-unknown-linux-gnu
 
   msrv:
-    name: msrv (1.89)
+    name: msrv (1.100.1)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - uses: Swatinem/rust-cache@v2
 
