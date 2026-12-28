@@ -4,11 +4,11 @@
 name = "radicom-codec-benchmarks"
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.100.1"
 publish = false
 
 [dependencies]
-radicom = "0.5.2"
+radicom = "0.6.0"
 radicom-codecs = { path = "../crates/radicom-codecs" }
 radicom-codecs-tool = { path = "../crates/radicom-codecs-tool" }
 serde = { version = "1", features = ["derive"] }

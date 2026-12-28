@@ -720,7 +720,7 @@ impl Tier1Decoder {
                 let triplet = flags | adjacent;
                 let mut candidates = eligible & (adjacent | (triplet << 3) | (triplet >> 3));
                 while candidates != 0 {
-                    let center = candidates & candidates.wrapping_neg();
+                    let center = candidates.isolate_lowest_one();
                     let shift = center.trailing_zeros() - 4;
                     candidates ^= center;
                     let neighbors = unsafe { *self.flags.get_unchecked(index) } as u32 >> shift;
