@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
+### Changed
+
+- Updated `radicom` to 0.6.0, which resolves `radicom-dict` to 0.6.0. `radicom 0.6.0`
+  has no public API changes; it raises its MSRV to Rust 1.100.1 and refreshes its
+  dependency lockfile.
+- Workspace MSRV raised from Rust 1.89 to 1.100.1. Both CI `msrv` jobs and
+  `cross-check` pin 1.100.1; the `@stable` jobs still track the latest stable.
+- CI and release now match `radicom`: the CI test matrix is named
+  `test (linux x64)` and `test (windows x64)`, and a `test-linux-arm64` job
+  (`test (linux arm64)`) runs the workspace tests on `ubuntu-24.04-arm`, including
+  the scalar JPEG 2000 run with `RADICOM_J2K_SIMD=0`. Release checks are split into
+  `checks before release (linux x64)` and `checks before release (linux arm64)`, and
+  publishing now requires the arm64 job to pass as well.
+- Dependency updates: `cc` 1.15.0 → 1.16.0, `flate2` 1.1.11 → 1.2.0, `js-sys`
+  0.3.107 → 0.3.108, `proc-macro2` 1.0.107 → 1.0.113, `quick-xml` 0.42.0 → 0.43.0,
+  `syn` 3.0.10 → 3.0.12, `thiserror` 2.0.21 → 2.0.27, `thiserror-impl` 2.0.21 → 2.0.27,
+  `wasm-bindgen`/`wasm-bindgen-macro`/`wasm-bindgen-macro-support`/
+  `wasm-bindgen-shared` 0.2.130 → 0.2.131; `tokio` 1.55.1 added via `js-sys`
+  (wasm target). Both lockfiles refreshed; the benchmarks crate's direct `serde`
+  and `serde_json` stay at 1.0.230 and 1.0.157.
+- Replaced the manual lowest-set-bit expression in the JPEG 2000 tier-1 decoder
+  with `u32::isolate_lowest_one()` to satisfy Clippy 1.100's
+  `manual_isolate_lowest_one` lint; behavior is unchanged.
+- The workspace release version and the five internal `radicom-codecs*` pins to 0.6.0.
+
 ## [0.5.2] - 2026-12-23
 
 ### Changed

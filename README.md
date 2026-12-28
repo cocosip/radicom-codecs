@@ -24,13 +24,13 @@ transfer syntaxes. It mirrors the split between the C# `fo-dicom` and
 
 ```toml
 [dependencies]
-radicom = "0.5.2"
-radicom-codecs = "0.5.2"
+radicom = "0.6.0"
+radicom-codecs = "0.6.0"
 ```
 
-Version `0.5.2` targets `radicom 0.5.2` and requires Rust 1.89 or newer. When
+Version `0.6.0` targets `radicom 0.6.0` and requires Rust 1.100.1 or newer. When
 upgrading from an earlier `radicom-codecs` release, update your direct `radicom`
-dependency to `0.5.2` as well: codec types and the global registry belong to that
+dependency to `0.6.0` as well: codec types and the global registry belong to that
 core version.
 
 The facade crate re-exports every codec type and owns registration. Depend on a
@@ -121,7 +121,7 @@ per second. The ratio divides encoded frame payload bytes by raw pixel bytes.
 
 ## Requirements
 
-Rust 1.89 or newer. No C/C++ toolchain, CMake or native codec library is required.
+Rust 1.100.1 or newer. No C/C++ toolchain, CMake or native codec library is required.
 
 ## CLI
 
@@ -144,13 +144,15 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 cargo doc --workspace --all-features --no-deps
-cargo +1.89.0 check --workspace --all-features
+cargo +1.100.1 check --workspace --all-features
 ```
 
-CI runs these gates on `master`/`main` for pushes and pull requests, plus a
-`cargo package` metadata check and an MSRV build. Pushing a `v<version>` tag runs
-the release workflow: it verifies the tag against every crate version, re-runs the
-gates, publishes the crates to crates.io in dependency order, and creates a GitHub
+CI runs these gates on `master`/`main` for pushes and pull requests on Linux x64
+and Windows x64, runs the workspace tests on Linux arm64 (`test-linux-arm64`),
+and adds a `cargo package` metadata check, an MSRV build, and an AArch64
+cross-check. Pushing a `v<version>` tag runs the release workflow: it verifies the
+tag against every crate version, re-runs the gates on Linux x64 and Linux arm64,
+publishes the crates to crates.io in dependency order, and creates a GitHub
 release whose notes compare the previous and current version. The version-bump,
 tagging, and recovery steps are in
 [docs/development/releasing.md](docs/development/releasing.md). Release history is

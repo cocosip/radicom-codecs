@@ -49,7 +49,7 @@ cargo test --workspace
 cargo test --workspace --all-features
 $env:RUSTDOCFLAGS = '-D warnings'
 cargo doc --workspace --all-features --no-deps
-cargo +1.89.0 check --workspace --all-features
+cargo +1.100.1 check --workspace --all-features
 cargo check --workspace --all-targets --all-features --target aarch64-unknown-linux-gnu
 # Every published crate must ship LICENSE and README.md with valid metadata.
 # `--list --allow-dirty` works before the new internal versions are published and

@@ -46,7 +46,7 @@ The implementation depends on the published `radicom` crate from crates.io:
 
 ```toml
 [dependencies]
-radicom = "0.5.2"
+radicom = "0.6.0"
 ```
 
 It must not use a local path dependency, so CI and consumers build exactly the
@@ -127,7 +127,7 @@ the following standard transfer syntax constants used by codec registration:
 - `HTJ2K_LOSSLESS_RPCL`
 - `HTJ2K_LOSSY`
 
-The released `radicom 0.5.2` transfer-syntax table is reconciled with its
+The released `radicom 0.6.0` transfer-syntax table is reconciled with its
 generated UID dictionary, the DICOM transfer syntax definitions, and fo-dicom:
 HTJ2K uses `.201`, `.202`, and `.203`. The codec project must assert those values
 and must not silently register under a different UID.
@@ -458,6 +458,22 @@ No shared third-party dependency moved: both lockfiles change only `radicom`,
 `serde` and `serde_json` stay at 1.0.230 and 1.0.157. External reference
 matrices quoted in the family documents are historical evidence and have not
 been re-run for this upgrade.
+
+For the `radicom 0.6.0` dependency upgrade, the Windows workspace suite passes
+529 tests with default features and with all features, along with fmt, Clippy
+(default and all features), rustdoc with `-D warnings`, the Rust 1.100.1
+all-features check, the AArch64 all-targets check, the packaged-metadata check
+for the five published crates, and the benchmarks locked check. `radicom 0.6.0`
+has no public API changes, so no production codec code changed; the only source
+change is the `isolate_lowest_one()` rewrite in the JPEG 2000 tier-1 decoder to
+clear Clippy 1.100's `manual_isolate_lowest_one` lint. The dependency update is
+`radicom 0.6.0`, which resolves its companion `radicom-dict` to `0.6.0`; both
+core versions cannot be mixed because codec types and the global registry belong
+to one core version. Both lockfiles refresh the shared dependency patches
+(including `quick-xml` 0.43.0, `flate2` 1.2.0, `thiserror` 2.0.27 and `syn`
+3.0.12); the benchmarks crate's direct `serde` and `serde_json` stay at 1.0.230
+and 1.0.157. External reference matrices quoted in the family documents are
+historical evidence and have not been re-run for this upgrade.
 
 Acceptance rules are:
 
