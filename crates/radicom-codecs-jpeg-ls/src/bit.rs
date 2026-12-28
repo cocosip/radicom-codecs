@@ -54,7 +54,7 @@ impl BitWriter {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn write_unary_with_suffix(
         &mut self,
         mut zeroes: u32,
@@ -148,6 +148,47 @@ const UNIT_RICE_TRIPLETS: [u8; 64] = {
     table
 };
 
+/// Eight-bit lookups for Golomb codes shorter than or equal to one byte.
+/// Entry `(length << 8) | error` holds the signed error; a length of 255 marks
+/// a code that is longer than eight bits, so it always fails the length check.
+const fn short_rice_table(k: u8) -> [u16; 256] {
+    let mut table = [0xff00u16; 256];
+    let mut error = -128i32;
+    while error <= 127 {
+        let mapped = ((error << 1) ^ (error >> 31)) as u32;
+        let length = (mapped >> k) + 1 + k as u32;
+        if length <= 8 {
+            let suffix_mask = (1u32 << k) - 1;
+            let code = (((1u32 << k) | (mapped & suffix_mask)) as usize) << (8 - length);
+            let fill = 1usize << (8 - length);
+            let entry = ((length as u16) << 8) | (error as i8 as u8 as u16);
+            let mut i = 0usize;
+            while i < fill {
+                table[code + i] = entry;
+                i += 1;
+            }
+        }
+        error += 1;
+    }
+    table
+}
+
+const SHORT_RICE: [[u16; 256]; 8] = [
+    short_rice_table(0),
+    short_rice_table(1),
+    short_rice_table(2),
+    short_rice_table(3),
+    short_rice_table(4),
+    short_rice_table(5),
+    short_rice_table(6),
+    short_rice_table(7),
+];
+
+/// The unit-Rice codes starting at the top two buffered bits: `1` (mapped 0,
+/// one bit) for heads 10/11 and `01` (mapped 1, two bits) for head 01. Entry
+/// `(length << 8) | error_i8`; head 00 is not a unit code (length 255).
+const UNIT_RICE_HEAD: [u16; 4] = [0xff00, 0x02ff, 0x0100, 0x0100];
+
 #[derive(Debug)]
 pub(crate) struct BitReader<'a> {
     data: &'a [u8],
@@ -157,6 +198,57 @@ pub(crate) struct BitReader<'a> {
     previous_ff: bool,
     #[cfg(target_arch = "x86_64")]
     can_unpack_stuffed_word: bool,
+}
+
+/// The two fields that advance on every decoded symbol. Keeping a copy in
+/// locals lets the hot loop advance them without touching the reader's fields
+/// until a refill or an out-of-line decode needs the reader.
+#[derive(Clone, Copy)]
+pub(crate) struct BitCache {
+    current: u64,
+    left: u8,
+}
+impl BitCache {
+    #[inline(always)]
+    pub(crate) fn take_zero_rice(&mut self) -> bool {
+        if self.left != 0 && self.current >> 63 != 0 {
+            self.current <<= 1;
+            self.left -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn take_nonpositive_unit_rice(&mut self) -> Option<i32> {
+        let head = (self.current >> 62) as usize;
+        if head == 0 {
+            return None;
+        }
+        // Left alignment guarantees `01` has two buffered bits, so only the
+        // leading `00` head is not a unit code.
+        let entry = UNIT_RICE_HEAD[head];
+        let length = (entry >> 8) as u8;
+        self.current = self.current.wrapping_shl(u32::from(length));
+        self.left -= length;
+        Some(i32::from((entry & 0xff) as u8 as i8))
+    }
+
+    #[inline(always)]
+    pub(crate) fn take_short_rice(&mut self, k: u8) -> Option<i32> {
+        if k >= 8 {
+            return None;
+        }
+        let entry = SHORT_RICE[usize::from(k)][(self.current >> 56) as usize];
+        let length = (entry >> 8) as u8;
+        if length > self.left {
+            return None;
+        }
+        self.current = self.current.wrapping_shl(u32::from(length));
+        self.left -= length;
+        Some(i32::from((entry & 0xff) as u8 as i8))
+    }
 }
 
 impl<'a> BitReader<'a> {
@@ -172,12 +264,25 @@ impl<'a> BitReader<'a> {
                 && std::arch::is_x86_feature_detected!("popcnt"),
         }
     }
+    #[inline(always)]
+    pub(crate) fn cache(&self) -> BitCache {
+        BitCache {
+            current: self.current,
+            left: self.left,
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn set_cache(&mut self, cache: BitCache) {
+        self.current = cache.current;
+        self.left = cache.left;
+    }
     #[cfg(test)]
     pub(crate) fn read_bit(&mut self) -> Result<bool, EntropyError> {
         if self.left == 0 {
             self.fill()?
         }
-        let bit = (self.current & (1 << (self.left - 1))) != 0;
+        let bit = self.current >> 63 != 0;
+        self.current <<= 1;
         self.left -= 1;
         Ok(bit)
     }
@@ -187,13 +292,13 @@ impl<'a> BitReader<'a> {
         if self.left == 0 {
             self.fill()?;
         }
-        let aligned = self.current << (64 - self.left);
-        Ok((!aligned).leading_zeros().min(u32::from(self.left)) as u8)
+        Ok((!self.current).leading_zeros().min(u32::from(self.left)) as u8)
     }
 
     #[inline]
     pub(crate) fn skip_buffered(&mut self, count: u8) {
         debug_assert!(count <= self.left);
+        self.current = self.current.wrapping_shl(u32::from(count));
         self.left -= count;
     }
 
@@ -213,8 +318,9 @@ impl<'a> BitReader<'a> {
             }
             let take = n.min(self.left);
             self.left -= take;
-            let mask = u64::from(u32::MAX >> (32 - take));
-            v = v.wrapping_shl(u32::from(take)) | ((self.current >> self.left) & mask) as u32;
+            let chunk = (self.current >> (64 - take)) as u32;
+            self.current = self.current.wrapping_shl(u32::from(take));
+            v = v.wrapping_shl(u32::from(take)) | chunk;
             n -= take;
         }
         Ok(v)
@@ -222,7 +328,8 @@ impl<'a> BitReader<'a> {
 
     #[inline(always)]
     pub(crate) fn take_zero_rice(&mut self) -> bool {
-        if self.left != 0 && (self.current >> (self.left - 1)) & 1 != 0 {
+        if self.left != 0 && self.current >> 63 != 0 {
+            self.current <<= 1;
             self.left -= 1;
             true
         } else {
@@ -231,16 +338,25 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn take_nonpositive_unit_rice(&mut self) -> Option<i32> {
-        if self.left >= 2 {
-            let head = (self.current >> (self.left - 2)) & 3;
-            if head != 0 {
-                let mapped = i32::from(head == 1);
-                self.left -= 1 + mapped as u8;
-                return Some(-mapped);
-            }
+    pub(crate) fn take_one_bit(&mut self) -> Result<bool, EntropyError> {
+        if self.left == 0 {
+            self.fill()?;
         }
-        None
+        if self.current >> 63 != 0 {
+            self.current <<= 1;
+            self.left -= 1;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn take_nonpositive_unit_rice(&mut self) -> Option<i32> {
+        let mut cache = self.cache();
+        let result = cache.take_nonpositive_unit_rice();
+        self.set_cache(cache);
+        result
     }
 
     #[inline(always)]
@@ -248,11 +364,12 @@ impl<'a> BitReader<'a> {
         if self.left < 6 {
             return None;
         }
-        let head = ((self.current >> (self.left - 6)) & 63) as usize;
+        let head = (self.current >> 58) as usize;
         let packed = UNIT_RICE_TRIPLETS[head];
         if packed == 0 {
             return None;
         }
+        self.current = self.current.wrapping_shl(u32::from(packed >> 3));
         self.left -= packed >> 3;
         Some(packed & 7)
     }
@@ -262,16 +379,26 @@ impl<'a> BitReader<'a> {
         if self.left == 0 {
             self.fill()?;
         }
-        let pending = self.current << (64 - self.left);
-        let zeroes = (pending | 1).leading_zeros();
+        let zeroes = self.current.leading_zeros();
         let width = zeroes + 1 + u32::from(k);
         if width <= u32::from(self.left) && zeroes < limit.min(63) {
             self.left -= width as u8;
             // The aligned code starts with unary zeroes and a one above the suffix.
-            let suffix = ((pending >> (64 - width)) as u32) ^ (1 << k);
+            let suffix = ((self.current >> (64 - width)) as u32) ^ (1 << k);
+            self.current = self.current.wrapping_shl(width);
             return Ok((zeroes << k) | suffix);
         }
         self.read_long_rice(k, limit, qbpp)
+    }
+
+    /// Decodes a complete Golomb code of at most eight bits through a lookup
+    /// table, returning its already unmapped signed error and length in bits.
+    #[inline(always)]
+    pub(crate) fn take_short_rice(&mut self, k: u8) -> Option<i32> {
+        let mut cache = self.cache();
+        let result = cache.take_short_rice(k);
+        self.set_cache(cache);
+        result
     }
 
     #[inline(never)]
@@ -281,15 +408,16 @@ impl<'a> BitReader<'a> {
             if self.left == 0 {
                 self.fill()?;
             }
-            let pending = self.current << (64 - self.left);
-            let zeroes = (pending.leading_zeros() as u8).min(self.left);
+            let zeroes = self.current.leading_zeros().min(u32::from(self.left)) as u8;
             prefix += u32::from(zeroes);
             if prefix > limit {
                 return Err(EntropyError::UnaryExceedsLimit);
             }
             self.left -= zeroes;
+            self.current = self.current.wrapping_shl(u32::from(zeroes));
             if self.left != 0 {
                 self.left -= 1;
+                self.current <<= 1;
                 break;
             }
         }
@@ -301,7 +429,9 @@ impl<'a> BitReader<'a> {
         }
         let suffix = if self.left >= k {
             self.left -= k;
-            ((self.current >> self.left) as u32) & ((1 << k) - 1)
+            let suffix = (self.current >> (64 - k)) as u32;
+            self.current = self.current.wrapping_shl(u32::from(k));
+            suffix
         } else {
             self.read_bits(k)?
         };
@@ -329,7 +459,7 @@ impl<'a> BitReader<'a> {
         }
         if padding != 0 {
             let padding_mask = (1u64 << padding) - 1;
-            if (self.current >> (self.left - padding)) & padding_mask != 0 {
+            if (self.current >> (64 - padding)) & padding_mask != 0 {
                 return Err("non-zero JPEG-LS padding bits".into());
             }
         }
@@ -345,6 +475,7 @@ impl<'a> BitReader<'a> {
         }
         Ok(())
     }
+    #[inline(always)]
     fn fill(&mut self) -> Result<(), EntropyError> {
         if !self.previous_ff {
             if let Some(bytes) = self.data[self.pos..].first_chunk::<8>() {
@@ -359,12 +490,19 @@ impl<'a> BitReader<'a> {
                     return Ok(());
                 }
             }
+        }
+        self.fill_slow()
+    }
+    #[cold]
+    #[inline(never)]
+    fn fill_slow(&mut self) -> Result<(), EntropyError> {
+        if !self.previous_ff {
             if let Some(bytes) = self.data[self.pos..].first_chunk::<4>() {
                 let word = u32::from_be_bytes(*bytes);
                 let inverted = !word;
                 if inverted.wrapping_sub(0x0101_0101) & !inverted & 0x8080_8080 == 0 {
                     self.pos += 4;
-                    self.current = u64::from(word);
+                    self.current = u64::from(word) << 32;
                     self.left = 32;
                     return Ok(());
                 }
@@ -378,7 +516,7 @@ impl<'a> BitReader<'a> {
                     unsafe { unpack_stuffed_word(u64::from_be_bytes(*bytes), self.previous_ff) }
                 {
                     self.pos += 8;
-                    self.current = word;
+                    self.current = word.wrapping_shl(64 - u32::from(width));
                     self.left = width;
                     self.previous_ff = bytes[7] == 0xff;
                     return Ok(());
@@ -391,11 +529,11 @@ impl<'a> BitReader<'a> {
             if b & 0x80 != 0 {
                 return Err(EntropyError::InvalidStuffedBit);
             }
-            self.current = u64::from(b);
+            self.current = u64::from(b) << 57;
             self.left = 7;
             self.previous_ff = false
         } else {
-            self.current = u64::from(b);
+            self.current = u64::from(b) << 56;
             self.left = 8;
         }
         if b == 0xff {
@@ -441,9 +579,13 @@ mod tests {
     #[test]
     fn buffered_unit_rice_matches_the_general_reader() {
         for head in 0..=u8::MAX {
-            for left in 0..=8 {
+            for left in 0u8..=8 {
                 let mut fast = BitReader::new(&[]);
-                fast.current = u64::from(head);
+                fast.current = if left == 0 {
+                    0
+                } else {
+                    u64::from(head) << (64 - left)
+                };
                 fast.left = left;
                 let mut generic = BitReader::new(&[]);
                 generic.current = fast.current;
@@ -462,12 +604,12 @@ mod tests {
 
     #[test]
     fn buffered_unit_rice_triplets_match_the_general_reader() {
-        for head in 0..64 {
+        for head in 0u8..64 {
             let mut fast = BitReader::new(&[]);
-            fast.current = head;
+            fast.current = u64::from(head) << 58;
             fast.left = 6;
             let mut generic = BitReader::new(&[]);
-            generic.current = head;
+            generic.current = fast.current;
             generic.left = 6;
             let values: Vec<_> = (0..3)
                 .filter_map(|_| generic.read_rice(0, 23, 8).ok())

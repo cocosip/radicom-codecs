@@ -15,7 +15,7 @@ pub(crate) struct ScanHeader {
     /// Point transform `Al`; the `Ah` nibble is ignored (T.87 C.2.3).
     pub point_transform: u8,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScanEntry {
     pub scan: ScanHeader,
     ids: [u8; 3],
@@ -31,6 +31,67 @@ pub(crate) struct ScanEntry {
     /// updates it for the following scans.
     pub restart_interval: u32,
 }
+
+const EMPTY_SCAN: ScanEntry = ScanEntry {
+    scan: ScanHeader {
+        components: 0,
+        near: 0,
+        ilv: 0,
+        point_transform: 0,
+    },
+    ids: [0; 3],
+    start: 0,
+    end: 0,
+    component: 0,
+    preset: Preset {
+        maxval: 0,
+        t1: 0,
+        t2: 0,
+        t3: 0,
+        reset: 0,
+    },
+    restart_interval: 0,
+};
+
+/// A JPEG-LS frame has at most three components, and each scan either
+/// interleaves them into one scan or codes one component per scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScanList {
+    entries: [ScanEntry; 3],
+    len: usize,
+}
+
+impl ScanList {
+    fn new() -> Self {
+        Self {
+            entries: [EMPTY_SCAN; 3],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, entry: ScanEntry) -> Result<(), String> {
+        let slot = self
+            .entries
+            .get_mut(self.len)
+            .ok_or("too many JPEG-LS scans")?;
+        *slot = entry;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [ScanEntry] {
+        &mut self.entries[..self.len]
+    }
+}
+
+impl std::ops::Deref for ScanList {
+    type Target = [ScanEntry];
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries[..self.len]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedHeader {
     pub frame: FrameHeader,
@@ -38,7 +99,7 @@ pub(crate) struct ParsedHeader {
     sampling: [(u8, u8); 3],
     /// CharLS colour transform from an APP8 `mrfx` segment; 0 means none.
     pub color_transformation: u8,
-    pub scans: Vec<ScanEntry>,
+    pub scans: ScanList,
 }
 
 impl ParsedHeader {
@@ -293,7 +354,7 @@ pub(crate) fn parse_header(data: &[u8]) -> Result<ParsedHeader, String> {
     // scan for all components. Marker segments may sit between scans (T.81
     // B.2.4.1); they update the header state for the following scans.
     let maximum = ((1u32 << frame.precision) - 1) as u16;
-    let mut scans = Vec::new();
+    let mut scans = ScanList::new();
     loop {
         let (scan, ids, after) = read_sos(data, at)?;
         let preset = match state.preset {
@@ -310,7 +371,7 @@ pub(crate) fn parse_header(data: &[u8]) -> Result<ParsedHeader, String> {
             component: 0,
             preset,
             restart_interval,
-        });
+        })?;
         let mut next_sos = None;
         let mut p = marker_at;
         loop {
@@ -335,7 +396,7 @@ pub(crate) fn parse_header(data: &[u8]) -> Result<ParsedHeader, String> {
         (first.scan.near, first.scan.ilv, first.scan.point_transform)
     };
     let mut covered = [false; 3];
-    for entry in &mut scans {
+    for entry in scans.as_mut_slice() {
         if entry.scan.near != near
             || entry.scan.ilv != ilv
             || entry.scan.point_transform != point_transform

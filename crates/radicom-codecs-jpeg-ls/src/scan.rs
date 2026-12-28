@@ -335,8 +335,10 @@ fn decode_regular_with_context(
         return Ok(corrected);
     }
     let k = ctx.k();
-    let mapped = decode_mapped(r, k, limit, qbpp)?;
-    let error = unmap_error(mapped) ^ ctx.correction(k | c.near as u8);
+    let error = match r.take_short_rice(k) {
+        Some(error) => error ^ ctx.correction(k | c.near as u8),
+        None => unmap_error(decode_mapped(r, k, limit, qbpp)?) ^ ctx.correction(k | c.near as u8),
+    };
     if error.wrapping_add(range / 2) as u32 >= range as u32 {
         return Err(EntropyError::PredictionErrorExceedsRange);
     }
@@ -406,18 +408,42 @@ fn decode_lossless_byte_regular(
     let sign = context_id >> 31;
     let bias = (state.bias() ^ sign) - sign;
     let predicted = correct_prediction(prediction + bias, 255);
-    if state.accepts_zero_rice() {
+    let zero_rice = state.accepts_zero_rice();
+    if zero_rice {
         if let Some(code_error) = reader.take_nonpositive_unit_rice() {
             let error = code_error ^ state.correction(0);
             state.update_nonpositive_unit_error(error);
             return Ok((predicted + ((error ^ sign) - sign)) & 255);
         }
     }
-    let k = state.k();
-    let error = unmap_error(decode_mapped(reader, k, 32, 8)?) ^ state.correction(k);
-    if error.wrapping_add(128) as u32 >= 256 {
-        return Err(EntropyError::PredictionErrorExceedsRange);
-    }
+    let error = if zero_rice {
+        // a <= n implies k == 0.
+        let correction = state.correction(0);
+        match reader.take_short_rice(0) {
+            Some(error) => error ^ correction,
+            None => {
+                let error = unmap_error(decode_mapped(reader, 0, 32, 8)?) ^ correction;
+                if error.wrapping_add(128) as u32 >= 256 {
+                    return Err(EntropyError::PredictionErrorExceedsRange);
+                }
+                error
+            }
+        }
+    } else {
+        // a > n implies k >= 1, so correction is zero. Table entries are i8
+        // errors and are in range by construction.
+        let k = state.k();
+        match reader.take_short_rice(k) {
+            Some(error) => error,
+            None => {
+                let error = unmap_error(decode_mapped(reader, k, 32, 8)?);
+                if error.wrapping_add(128) as u32 >= 256 {
+                    return Err(EntropyError::PredictionErrorExceedsRange);
+                }
+                error
+            }
+        }
+    };
     state.update(error, 0, 64);
     Ok((predicted + ((error ^ sign) - sign)) & 255)
 }
@@ -482,6 +508,12 @@ fn decode_run_interrupt(
         (0usize, rb, if rb >= ra { 1 } else { -1 })
     };
     let k = contexts[typ].k();
+    if typ == 0 && k == 0 && r.take_one_bit()? {
+        // The single-bit code for a zero run-interruption error is the common
+        // case on smooth data: the reference sample is the reconstructed one.
+        contexts[0].update_zero_interrupt(c.preset.reset as i32);
+        return Ok(reference);
+    }
     let mapped = decode_mapped(r, k, limit - u32::from(J[run_index]) - 1, qbpp)? as i32;
     if mapped > range {
         return Err("mapped run interruption error exceeds RANGE".into());
@@ -498,6 +530,48 @@ fn decode_run_interrupt(
         c.maxval as i32,
         range,
     ))
+}
+
+/// Run-interruption sample for an 8-bit mono lossless scan. Parameters are
+/// fixed by the lossless 8-bit preset: RANGE=256, LIMIT=32, QBPP=8, RESET=64,
+/// NEAR=0 and MAXVAL=255.
+#[inline(always)]
+fn decode_run_interrupt_byte_lossless(
+    r: &mut BitReader<'_>,
+    contexts: &mut [RunContext; 2],
+    run_index: usize,
+    ra: i32,
+    rb: i32,
+) -> Result<i32, String> {
+    let limit = 31 - u32::from(J[run_index]);
+    if ra == rb {
+        let k = contexts[1].k();
+        let mapped = decode_mapped(r, k, limit, 8)? as i32;
+        if mapped > 256 {
+            return Err("mapped run interruption error exceeds RANGE".into());
+        }
+        let error = contexts[1].decode_value(mapped + 1, k, 64);
+        if !(-128..=127).contains(&error) {
+            return Err("run interruption error exceeds RANGE".into());
+        }
+        Ok((ra + error) & 255)
+    } else {
+        let sign = if rb >= ra { 1 } else { -1 };
+        let k = contexts[0].k();
+        if k == 0 && r.take_one_bit()? {
+            contexts[0].update_zero_interrupt(64);
+            return Ok(rb);
+        }
+        let mapped = decode_mapped(r, k, limit, 8)? as i32;
+        if mapped > 256 {
+            return Err("mapped run interruption error exceeds RANGE".into());
+        }
+        let error = contexts[0].decode_value(mapped, k, 64);
+        if !(-128..=127).contains(&error) {
+            return Err("run interruption error exceeds RANGE".into());
+        }
+        Ok((rb + sign * error) & 255)
+    }
 }
 
 #[inline(always)]
@@ -800,7 +874,6 @@ fn encode_mono_lossless(
         }
     }
 }
-
 fn encode_mono_lossless_typed<S: EncodeMonoSample>(
     c: ScanConfig,
     input: &[S],
@@ -1367,6 +1440,26 @@ pub(crate) fn decode_byte_scan(
     restart_interval: u32,
 ) -> Result<Vec<u8>, String> {
     debug_assert!(c.maxval <= 255 && matches!(c.ilv, 0 | 2));
+    if c.components == 1 && c.maxval == 255 {
+        if is_byte_lossless(&c) && c.preset == DEFAULT_8_PRESET {
+            return decode_byte_mono::<0>(
+                c,
+                scan,
+                restart_interval,
+                &INIT_CONTEXTS_RANGE_256,
+                &DEFAULT_BYTE_GRADIENTS,
+            );
+        }
+        if c.near == 3 && c.preset == NEAR3_8_PRESET {
+            return decode_byte_mono::<3>(
+                c,
+                scan,
+                restart_interval,
+                &INIT_CONTEXTS_RANGE_38,
+                &NEAR3_BYTE_GRADIENTS,
+            );
+        }
+    }
     decode_sample_scan::<u8>(c, scan, restart_interval)
 }
 
@@ -1382,6 +1475,9 @@ pub(crate) fn decode_word_scan(
 trait OutputSample: Copy + Default {
     fn as_integer(self) -> i32;
     fn from_integer(value: i32) -> Self;
+    fn fill_run(dst: &mut [Self], value: i32) {
+        dst.fill(Self::from_integer(value));
+    }
 }
 
 impl OutputSample for u16 {
@@ -1413,6 +1509,41 @@ impl OutputSample for u8 {
         debug_assert!((0..=255).contains(&value));
         value as u8
     }
+
+    #[inline(always)]
+    fn fill_run(dst: &mut [Self], value: i32) {
+        debug_assert!((0..=255).contains(&value));
+        let byte = value as u8;
+        let len = dst.len();
+        let ptr = dst.as_mut_ptr();
+        // SAFETY: every store stays inside `dst`, and the overlapping tail
+        // stores only rewrite bytes that are already inside the slice.
+        unsafe {
+            if len >= 32 {
+                std::ptr::write_bytes(ptr, byte, len);
+            } else if len >= 16 {
+                let word = u64::from_ne_bytes([byte; 8]);
+                (ptr as *mut u64).write_unaligned(word);
+                (ptr.add(8) as *mut u64).write_unaligned(word);
+                (ptr.add(len - 16) as *mut u64).write_unaligned(word);
+                (ptr.add(len - 8) as *mut u64).write_unaligned(word);
+            } else if len >= 8 {
+                let word = u64::from_ne_bytes([byte; 8]);
+                (ptr as *mut u64).write_unaligned(word);
+                (ptr.add(len - 8) as *mut u64).write_unaligned(word);
+            } else if len >= 4 {
+                let word = u32::from_ne_bytes([byte; 4]);
+                (ptr as *mut u32).write_unaligned(word);
+                (ptr.add(len - 4) as *mut u32).write_unaligned(word);
+            } else if len >= 2 {
+                let word = u16::from_ne_bytes([byte; 2]);
+                (ptr as *mut u16).write_unaligned(word);
+                (ptr.add(len - 2) as *mut u16).write_unaligned(word);
+            } else if len == 1 {
+                *ptr = byte;
+            }
+        }
+    }
 }
 
 fn decode_sample_scan<T: OutputSample>(
@@ -1435,6 +1566,281 @@ fn decode_sample_scan<T: OutputSample>(
 
 fn is_byte_lossless(c: &ScanConfig) -> bool {
     c.near == 0 && c.maxval == 255 && c.preset.maxval == 255 && c.preset.reset == 64
+}
+
+const DEFAULT_8_PRESET: Preset = Preset {
+    maxval: 255,
+    t1: 3,
+    t2: 7,
+    t3: 21,
+    reset: 64,
+};
+
+const NEAR3_8_PRESET: Preset = Preset {
+    maxval: 255,
+    t1: 12,
+    t2: 22,
+    t3: 42,
+    reset: 64,
+};
+
+const fn byte_gradient_table(near: usize) -> [i8; 511] {
+    let mut values = [0i8; 511];
+    let center = 255usize;
+    let starts = [near + 1, 3 + 3 * near, 7 + 5 * near, 21 + 7 * near, 256];
+    let mut level = 0usize;
+    while level < 4 {
+        let value = level as i8 + 1;
+        let start = starts[level];
+        let end = starts[level + 1];
+        let mut i = start;
+        while i < end {
+            values[center + i] = value;
+            i += 1;
+        }
+        let mut i = center + 1 - end;
+        let stop = center + 1 - start;
+        while i < stop {
+            values[i] = -value;
+            i += 1;
+        }
+        level += 1;
+    }
+    values
+}
+
+static DEFAULT_BYTE_GRADIENTS: [i8; 511] = byte_gradient_table(0);
+static NEAR3_BYTE_GRADIENTS: [i8; 511] = byte_gradient_table(3);
+static INIT_CONTEXTS_RANGE_256: [RegularContext; 365] = [RegularContext::new(256); 365];
+static INIT_CONTEXTS_RANGE_38: [RegularContext; 365] = [RegularContext::new(38); 365];
+
+/// Specialised decoder for a single-component 8-bit scan with the default
+/// lossless (`NEAR=0`) or near-lossless (`NEAR=3`) preset. Keeping the hot loop
+/// out of the generic sample writer lets the fixed preset constants fold and
+/// the gradient table stay resident across symbols.
+fn decode_byte_mono<const NEAR: i32>(
+    c: ScanConfig,
+    scan: &[u8],
+    restart_interval: u32,
+    initial_contexts: &'static [RegularContext; 365],
+    gradients: &'static [i8; 511],
+) -> Result<Vec<u8>, String> {
+    debug_assert!(c.components == 1 && c.maxval == 255 && c.near == NEAR as u16);
+    debug_assert!(if NEAR == 0 {
+        is_byte_lossless(&c) && c.preset == DEFAULT_8_PRESET
+    } else {
+        NEAR == 3 && c.preset == NEAR3_8_PRESET
+    });
+    let range: i32 = if NEAR == 0 { 256 } else { 38 };
+    const LIMIT: u32 = 32;
+    let qbpp: u8 = if NEAR == 0 { 8 } else { 6 };
+    let segments = if restart_interval == 0 {
+        Vec::new()
+    } else {
+        split_restart_segments(
+            scan,
+            restart_interval,
+            expected_segments(&c, restart_interval),
+        )?
+    };
+    let values = unsafe { gradients.as_ptr().add(255) };
+    let quantize = |difference: i32| -> i32 {
+        // SAFETY: differences of two 8-bit samples stay in -255..=255 and the
+        // pointer is centered on 255.
+        unsafe { i32::from(*values.offset(difference as isize)) }
+    };
+    let interval = u64::from(restart_interval);
+    let mut segment_index = 0usize;
+    let mut reader = BitReader::new(segments.first().copied().unwrap_or(scan));
+    let mut cache = reader.cache();
+    let mut contexts = *initial_contexts;
+    let mut run_contexts = [RunContext::new(0, range), RunContext::new(1, range)];
+    let mut run_index = 0usize;
+    let width = c.width;
+    let stride = width + 2;
+    let mut stack_lines = [0u8; 260];
+    let mut allocated_lines;
+    let lines = if stride * 2 <= stack_lines.len() {
+        &mut stack_lines[..stride * 2]
+    } else {
+        allocated_lines = vec![0u8; stride * 2];
+        &mut allocated_lines
+    };
+    let (mut previous, mut current) = lines.split_at_mut(stride);
+    let mut previous_left = 0u8;
+    let mut output = Vec::with_capacity(width * c.height);
+    for y in 0..c.height {
+        if interval != 0 && y != 0 && (y as u64).is_multiple_of(interval) {
+            reader.set_cache(cache);
+            begin_restart_interval(&mut reader, &segments, &mut segment_index)?;
+            reset_restart_state(
+                range,
+                &mut contexts,
+                &mut run_contexts,
+                std::slice::from_mut(&mut run_index),
+                previous,
+                std::slice::from_mut(&mut previous_left),
+            );
+            cache = reader.cache();
+        }
+        previous[0] = previous_left;
+        previous[width + 1] = previous[width];
+        let base = previous.as_ptr();
+        let row = unsafe { current.as_mut_ptr().add(1) };
+        let mut p = base;
+        let mut ra = i32::from(previous[1]);
+        let mut horizontal = quantize(ra - i32::from(previous[0]));
+        let mut x = 0usize;
+        while x < width {
+            // SAFETY: x < width and the line has stride = width + 2 samples.
+            let (rc, rb, rd) =
+                unsafe { (i32::from(*p), i32::from(*p.add(1)), i32::from(*p.add(2))) };
+            let next = quantize(rd - rb);
+            let qs = (next * 9 + horizontal) * 9 + quantize(rc - ra);
+            horizontal = next;
+            if qs == 0 {
+                reader.set_cache(cache);
+                let run = decode_run_length(&mut reader, width - x, &mut run_index)?;
+                if run != 0 {
+                    // SAFETY: x + run <= width and row has width samples.
+                    unsafe {
+                        std::slice::from_raw_parts_mut(row.add(x), run).fill(ra as u8);
+                    }
+                }
+                x += run;
+                if x == width {
+                    cache = reader.cache();
+                    break;
+                }
+                // SAFETY: x <= width, so p.add(run + 1) reaches previous[x + 1].
+                let rb_run = i32::from(unsafe { *p.add(run + 1) });
+                ra = if NEAR == 0 {
+                    decode_run_interrupt_byte_lossless(
+                        &mut reader,
+                        &mut run_contexts,
+                        run_index,
+                        ra,
+                        rb_run,
+                    )?
+                } else {
+                    decode_run_interrupt(
+                        &mut reader,
+                        &mut run_contexts,
+                        run_index,
+                        ra,
+                        rb_run,
+                        &c,
+                        range,
+                        LIMIT,
+                        qbpp,
+                    )?
+                };
+                cache = reader.cache();
+                // SAFETY: x < width now.
+                unsafe { *row.add(x) = ra as u8 };
+                run_index = run_index.saturating_sub(1);
+                x += 1;
+                p = unsafe { base.add(x) };
+                if run != 0 {
+                    // SAFETY: x <= width, so p.add(1) reaches previous[x + 1].
+                    horizontal =
+                        quantize(i32::from(unsafe { *p.add(1) }) - i32::from(unsafe { *p }));
+                }
+            } else {
+                // SAFETY: qs is a base-nine combination of quantized gradients.
+                let state = unsafe { contexts.get_unchecked_mut(qs.unsigned_abs() as usize) };
+                let sign = qs >> 31;
+                let bias = (state.bias() ^ sign) - sign;
+                let predicted = correct_prediction(predict(ra, rb, rc) + bias, 255);
+                if NEAR == 0 {
+                    if state.accepts_zero_rice() {
+                        if let Some(code_error) = cache.take_nonpositive_unit_rice() {
+                            let error = code_error ^ state.correction(0);
+                            state.update_nonpositive_unit_error(error);
+                            ra = (predicted + ((error ^ sign) - sign)) & 255;
+                            // SAFETY: x < width.
+                            unsafe { *row.add(x) = ra as u8 };
+                            x += 1;
+                            p = unsafe { p.add(1) };
+                            continue;
+                        }
+                        // a <= n implies k == 0.
+                        let correction = state.correction(0);
+                        let error = match cache.take_short_rice(0) {
+                            Some(error) => error ^ correction,
+                            None => {
+                                reader.set_cache(cache);
+                                let error =
+                                    unmap_error(decode_mapped(&mut reader, 0, 32, 8)?) ^ correction;
+                                if error.wrapping_add(128) as u32 >= 256 {
+                                    return Err(EntropyError::PredictionErrorExceedsRange.into());
+                                }
+                                cache = reader.cache();
+                                error
+                            }
+                        };
+                        state.update(error, 0, 64);
+                        ra = (predicted + ((error ^ sign) - sign)) & 255;
+                    } else {
+                        // a > n implies k >= 1, so correction is zero.
+                        let k = state.k();
+                        let error = match cache.take_short_rice(k) {
+                            Some(error) => error,
+                            None => {
+                                reader.set_cache(cache);
+                                let error = unmap_error(decode_mapped(&mut reader, k, 32, 8)?);
+                                if error.wrapping_add(128) as u32 >= 256 {
+                                    return Err(EntropyError::PredictionErrorExceedsRange.into());
+                                }
+                                cache = reader.cache();
+                                error
+                            }
+                        };
+                        state.update(error, 0, 64);
+                        ra = (predicted + ((error ^ sign) - sign)) & 255;
+                    }
+                } else {
+                    if state.accepts_zero_rice() && cache.take_zero_rice() {
+                        state.update_zero_error(64);
+                        ra = predicted;
+                        // SAFETY: x < width.
+                        unsafe { *row.add(x) = ra as u8 };
+                        x += 1;
+                        p = unsafe { p.add(1) };
+                        continue;
+                    }
+                    // NEAR > 0 never applies the lossless error correction.
+                    let k = state.k();
+                    let error = match cache.take_short_rice(k) {
+                        Some(error) => error,
+                        None => {
+                            reader.set_cache(cache);
+                            let error = unmap_error(decode_mapped(&mut reader, k, LIMIT, qbpp)?);
+                            if error.wrapping_add(range / 2) as u32 >= range as u32 {
+                                return Err(EntropyError::PredictionErrorExceedsRange.into());
+                            }
+                            cache = reader.cache();
+                            error
+                        }
+                    };
+                    state.update(error, NEAR, 64);
+                    let signed_error = (error ^ sign) - sign;
+                    ra = reconstructed(predicted, signed_error, 1, NEAR, 255, range);
+                }
+                // SAFETY: x < width.
+                unsafe { *row.add(x) = ra as u8 };
+                x += 1;
+                p = unsafe { p.add(1) };
+            }
+        }
+        // SAFETY: every position of the row was written above.
+        output.extend_from_slice(unsafe { std::slice::from_raw_parts(row, width) });
+        previous_left = previous[1];
+        std::mem::swap(&mut previous, &mut current);
+    }
+    reader.set_cache(cache);
+    reader.finish()?;
+    Ok(output)
 }
 
 /// Single-component scans decode directly into scalar rows, avoiding the
@@ -1750,7 +2156,7 @@ fn decode_component_line<T: OutputSample, const BYTE_LOSSLESS: bool>(
         horizontal = next;
         if qs == 0 {
             let run = decode_run_length(reader, width - x, &mut run_index)?;
-            current[x..x + run].fill(T::from_integer(ra));
+            T::fill_run(&mut current[x..x + run], ra);
             x += run;
             if x == width {
                 break;
@@ -2452,5 +2858,16 @@ mod tests {
         // inside row 0.
         assert_eq!(restart_markers(&moved), restart_markers(&encoded));
         assert!(decode_scan(cfg, &moved, 1).is_err());
+    }
+
+    #[test]
+    fn default_byte_gradient_tables_match_the_dynamic_tables() {
+        let lossless = GradientTable::new(DEFAULT_8_PRESET, 0);
+        assert_eq!(
+            DEFAULT_BYTE_GRADIENTS.as_slice(),
+            lossless.values.as_slice()
+        );
+        let near = GradientTable::new(NEAR3_8_PRESET, 3);
+        assert_eq!(NEAR3_BYTE_GRADIENTS.as_slice(), near.values.as_slice());
     }
 }

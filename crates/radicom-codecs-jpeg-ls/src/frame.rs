@@ -549,7 +549,7 @@ fn decode_samples(
         // component plane grid derived from the sampling factors. The SOS id
         // decides which plane a scan fills, not the scan order.
         let mut planes = vec![Vec::new(); layout.components as usize];
-        for entry in &h.scans {
+        for entry in h.scans.iter() {
             let plane_grid = geometry[entry.component];
             let cfg = ScanConfig {
                 width: plane_grid.columns,

@@ -6,8 +6,9 @@ pub(crate) struct RegularContext {
     c: i8,
 }
 impl RegularContext {
-    pub(crate) fn new(range: i32) -> Self {
-        let a = ((range + 32) / 64).max(2);
+    pub(crate) const fn new(range: i32) -> Self {
+        let a = (range + 32) / 64;
+        let a = if a > 2 { a } else { 2 };
         Self {
             a,
             b: 0,
@@ -18,13 +19,13 @@ impl RegularContext {
     #[inline]
     pub(crate) fn k(&self) -> u8 {
         let (a, n) = (self.a as u32, self.n as u32);
-        if a <= n * 2 {
-            return u8::from(a > n);
+        let mut k = 0u32;
+        let mut probe = n;
+        while probe < a && k < 16 {
+            k += 1;
+            probe <<= 1;
         }
-        // Setting the low bit keeps the leading-zero count and gives the
-        // compiler nonzero inputs for finding the highest set bit.
-        let shift = (n | 1).leading_zeros() - (a | 1).leading_zeros();
-        (shift + u32::from((n << shift) < a)).min(16) as u8
+        k as u8
     }
     #[inline]
     pub(crate) fn correction(&self, k: u8) -> i32 {
@@ -148,6 +149,18 @@ impl RunContext {
         self.update(e, temp - self.typ, reset);
         e
     }
+    #[inline(always)]
+    pub(crate) fn update_zero_interrupt(&mut self, reset: i32) {
+        debug_assert_eq!(self.typ, 0);
+        // Equivalent to update(0, 0, reset) for interruption type 0: A does
+        // not change and N advances, halving all statistics at the reset.
+        if self.n == reset {
+            self.a >>= 1;
+            self.n >>= 1;
+            self.nn >>= 1;
+        }
+        self.n = self.n.saturating_add(1);
+    }
     fn update(&mut self, e: i32, m: i32, reset: i32) {
         if e < 0 {
             self.nn += 1
@@ -185,8 +198,8 @@ mod tests {
                 regular.update(0, 1, 64);
                 zero.update_zero_error(64);
                 assert_eq!(
-                    (zero.a, zero.b, zero.n, zero.c),
-                    (regular.a, regular.b, regular.n, regular.c)
+                    (zero.a, zero.b, zero.n, zero.c, zero.k()),
+                    (regular.a, regular.b, regular.n, regular.c, regular.k())
                 );
             }
         }
@@ -202,8 +215,8 @@ mod tests {
                     generic.update(error, 0, 64);
                     fast.update_nonpositive_unit_error(error);
                     assert_eq!(
-                        (fast.a, fast.b, fast.n, fast.c),
-                        (generic.a, generic.b, generic.n, generic.c)
+                        (fast.a, fast.b, fast.n, fast.c, fast.k()),
+                        (generic.a, generic.b, generic.n, generic.c, generic.k())
                     );
                 }
             }
@@ -225,8 +238,8 @@ mod tests {
                         generic.update(error, 0, 64);
                     }
                     assert_eq!(
-                        (fast.a, fast.b, fast.n, fast.c),
-                        (generic.a, generic.b, generic.n, generic.c),
+                        (fast.a, fast.b, fast.n, fast.c, fast.k()),
+                        (generic.a, generic.b, generic.n, generic.c, generic.k()),
                     );
                 }
             }

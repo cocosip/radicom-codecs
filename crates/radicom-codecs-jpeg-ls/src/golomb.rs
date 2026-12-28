@@ -1,5 +1,5 @@
 use crate::bit::{BitReader, BitWriter, EntropyError};
-#[inline]
+#[inline(always)]
 pub(crate) fn encode_mapped(
     w: &mut BitWriter,
     k: u8,

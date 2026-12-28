@@ -12,7 +12,11 @@ mod scan;
 use frame::Layout;
 use radicom::error::{CodecError, Error};
 use radicom::model::buffer::MemoryBuffer;
+use radicom::model::element::DicomElement;
+use radicom::model::item::DicomItem;
+use radicom::model::tag::Tag;
 use radicom::model::transfer_syntax::{syntaxes, TransferSyntax};
+use radicom::model::vr::Vr;
 use radicom::pixel::codec::{Codec, CodecParams, JpegLsParams};
 use radicom::pixel::photometric::PhotometricInterpretation;
 use radicom::pixel::{PixelData, PixelDataRef};
@@ -171,8 +175,50 @@ fn operate(
         // output samples and the rewritten PI agree (PS3.5 Table 8.2.3-1 note 3).
         let source_ybr =
             src.photometric_interpretation() == Some(PhotometricInterpretation::YbrFull);
+        let frame_count = src.number_of_frames();
+        if frame_count == 1 {
+            let b = src
+                .get_frame(0)
+                .map_err(|e| error(codec, "decode", format!("frame 0: {e}")))?;
+            let bytes = b
+                .data()
+                .map_err(|e| error(codec, "decode", format!("frame 0: {e}")))?;
+            let frame = frame::decode(
+                &layout,
+                bytes.as_ref(),
+                p,
+                (syntax.uid() == syntaxes::JPEG_LS_LOSSLESS.uid()).then_some(0),
+                source_ybr,
+            )
+            .map_err(|m| error(codec, "decode", format!("frame 0: {m}")))?;
+            frame::update_decoded_color_metadata(dst, &layout);
+            let even = frame.len().is_multiple_of(2);
+            let result = if even && dst.dataset_mut().item(&Tag::PIXEL_DATA).is_none() {
+                // Equivalent to the single native frame `PixelData::add_frame_buffer`
+                // stores, without re-deriving the empty destination's storage kind.
+                let vr = if matches!(layout.bits_allocated, 16 | 32 | 64) {
+                    Vr::Ow
+                } else {
+                    Vr::Ob
+                };
+                dst.dataset_mut()
+                    .insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+                        Tag::PIXEL_DATA,
+                        vr,
+                        Arc::new(MemoryBuffer::from(frame)),
+                    )));
+                dst.dataset_mut().remove(Tag::NUMBER_OF_FRAMES);
+                return Ok(());
+            } else if even {
+                dst.add_frame_buffer(Arc::new(MemoryBuffer::from(frame)))
+            } else {
+                dst.add_frame(frame)
+            };
+            result.map_err(|e| error(codec, "decode", e.to_string()))?;
+            return Ok(());
+        }
         let mut frames = Vec::new();
-        for i in 0..src.number_of_frames() {
+        for i in 0..frame_count {
             let b = src
                 .get_frame(i)
                 .map_err(|e| error(codec, "decode", format!("frame {i}: {e}")))?;
@@ -188,18 +234,39 @@ fn operate(
                     source_ybr,
                 )
                 .map_err(|m| error(codec, "decode", format!("frame {i}: {m}")))?,
-            )
+            );
         }
         // Design §8.1: rewrite metadata that affects the frame-size calculation
         // before the first `add_frame`, never after it.
         frame::update_decoded_color_metadata(dst, &layout);
-        for f in frames {
-            let result = if f.len().is_multiple_of(2) {
-                dst.add_frame_buffer(Arc::new(MemoryBuffer::from(f)))
+        if frames.len() == 1
+            && frames[0].len().is_multiple_of(2)
+            && dst.dataset_mut().item(&Tag::PIXEL_DATA).is_none()
+        {
+            // Equivalent to the single native frame `PixelData::add_frame_buffer`
+            // stores, without re-deriving the empty destination's storage kind.
+            let vr = if matches!(layout.bits_allocated, 16 | 32 | 64) {
+                Vr::Ow
             } else {
-                dst.add_frame(f)
+                Vr::Ob
             };
-            result.map_err(|e| error(codec, "decode", e.to_string()))?;
+            let frame = frames.pop().expect("checked single frame");
+            dst.dataset_mut()
+                .insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+                    Tag::PIXEL_DATA,
+                    vr,
+                    Arc::new(MemoryBuffer::from(frame)),
+                )));
+            dst.dataset_mut().remove(Tag::NUMBER_OF_FRAMES);
+        } else {
+            for f in frames {
+                let result = if f.len().is_multiple_of(2) {
+                    dst.add_frame_buffer(Arc::new(MemoryBuffer::from(f)))
+                } else {
+                    dst.add_frame(f)
+                };
+                result.map_err(|e| error(codec, "decode", e.to_string()))?;
+            }
         }
         Ok(())
     } else {
