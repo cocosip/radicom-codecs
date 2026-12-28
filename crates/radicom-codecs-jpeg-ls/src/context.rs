@@ -107,6 +107,71 @@ impl RegularContext {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunContext {
+    typ: i32,
+    a: i32,
+    n: i32,
+    nn: i32,
+}
+impl RunContext {
+    pub(crate) fn new(typ: i32, range: i32) -> Self {
+        Self {
+            typ,
+            a: ((range + 32) / 64).max(2),
+            n: 1,
+            nn: 0,
+        }
+    }
+    pub(crate) fn k(&self) -> u8 {
+        let a = i64::from(self.a) + i64::from(self.n >> 1) * i64::from(self.typ);
+        golomb_k(a, self.n)
+    }
+    fn map_error(&self, e: i32, k: u8) -> bool {
+        (k == 0 && e > 0 && 2 * self.nn < self.n)
+            || (e < 0 && 2 * self.nn >= self.n)
+            || (e < 0 && k != 0)
+    }
+
+    pub(crate) fn encode_value(&mut self, e: i32, k: u8, reset: i32) -> u32 {
+        let m = 2 * e.abs() - self.typ - i32::from(self.map_error(e, k));
+        self.update(e, m, reset);
+        m as u32
+    }
+    pub(crate) fn decode_value(&mut self, temp: i32, k: u8, reset: i32) -> i32 {
+        let map = (temp & 1) != 0;
+        let abs = (temp + i32::from(map)) / 2;
+        let neg = (k != 0 || (2 * self.nn >= self.n)) == map;
+        let e = if neg { -abs } else { abs };
+        // The Golomb value is offset by the interruption type for sign
+        // reconstruction, while context statistics use the unoffset value.
+        self.update(e, temp - self.typ, reset);
+        e
+    }
+    fn update(&mut self, e: i32, m: i32, reset: i32) {
+        if e < 0 {
+            self.nn += 1
+        }
+        self.a = self
+            .a
+            .saturating_add(m.saturating_add(1).saturating_sub(self.typ) >> 1);
+        if self.n == reset {
+            self.a >>= 1;
+            self.n >>= 1;
+            self.nn >>= 1
+        }
+        self.n = self.n.saturating_add(1)
+    }
+}
+
+/// Compare at the difference in bit widths, then resolve the one-bit ambiguity.
+#[inline]
+fn golomb_k(a: i64, n: i32) -> u8 {
+    let n = i64::from(n);
+    let shift = n.leading_zeros().saturating_sub(a.leading_zeros()).min(16);
+    (shift + u32::from((n << shift) < a)).min(16) as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,68 +264,4 @@ mod tests {
             }
         }
     }
-}
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RunContext {
-    typ: i32,
-    a: i32,
-    n: i32,
-    nn: i32,
-}
-impl RunContext {
-    pub(crate) fn new(typ: i32, range: i32) -> Self {
-        Self {
-            typ,
-            a: ((range + 32) / 64).max(2),
-            n: 1,
-            nn: 0,
-        }
-    }
-    pub(crate) fn k(&self) -> u8 {
-        let a = i64::from(self.a) + i64::from(self.n >> 1) * i64::from(self.typ);
-        golomb_k(a, self.n)
-    }
-    fn map_error(&self, e: i32, k: u8) -> bool {
-        (k == 0 && e > 0 && 2 * self.nn < self.n)
-            || (e < 0 && 2 * self.nn >= self.n)
-            || (e < 0 && k != 0)
-    }
-
-    pub(crate) fn encode_value(&mut self, e: i32, k: u8, reset: i32) -> u32 {
-        let m = 2 * e.abs() - self.typ - i32::from(self.map_error(e, k));
-        self.update(e, m, reset);
-        m as u32
-    }
-    pub(crate) fn decode_value(&mut self, temp: i32, k: u8, reset: i32) -> i32 {
-        let map = (temp & 1) != 0;
-        let abs = (temp + i32::from(map)) / 2;
-        let neg = (k != 0 || (2 * self.nn >= self.n)) == map;
-        let e = if neg { -abs } else { abs };
-        // The Golomb value is offset by the interruption type for sign
-        // reconstruction, while context statistics use the unoffset value.
-        self.update(e, temp - self.typ, reset);
-        e
-    }
-    fn update(&mut self, e: i32, m: i32, reset: i32) {
-        if e < 0 {
-            self.nn += 1
-        }
-        self.a = self
-            .a
-            .saturating_add(m.saturating_add(1).saturating_sub(self.typ) >> 1);
-        if self.n == reset {
-            self.a >>= 1;
-            self.n >>= 1;
-            self.nn >>= 1
-        }
-        self.n = self.n.saturating_add(1)
-    }
-}
-
-/// Compare at the difference in bit widths, then resolve the one-bit ambiguity.
-#[inline]
-fn golomb_k(a: i64, n: i32) -> u8 {
-    let n = i64::from(n);
-    let shift = n.leading_zeros().saturating_sub(a.leading_zeros()).min(16);
-    (shift + u32::from((n << shift) < a)).min(16) as u8
 }

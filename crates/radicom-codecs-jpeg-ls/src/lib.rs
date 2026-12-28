@@ -222,13 +222,18 @@ fn operate(
             ));
         }
         let layout = Layout::source(src).map_err(|m| error(codec, "encode", m))?;
-        let destination = Layout::destination(dst).map_err(|m| error(codec, "encode", m))?;
-        if layout.width != destination.width
-            || layout.height != destination.height
-            || layout.bits_allocated != destination.bits_allocated
-            || layout.bits_stored != destination.bits_stored
-            || layout.components != destination.components
-            || layout.signed != destination.signed
+        // Only the fields that define the frame layout are compared; the
+        // destination is a fresh native container, so its photometric
+        // interpretation and planar configuration are not consulted.
+        let destination = dst
+            .bits_allocated()
+            .map_err(|e| error(codec, "encode", e.to_string()))?;
+        if layout.width != dst.width() as usize
+            || layout.height != dst.height() as usize
+            || layout.bits_allocated != destination
+            || u16::from(layout.bits_stored) != dst.bits_stored()
+            || u16::from(layout.components) != dst.samples_per_pixel()
+            || u16::from(layout.signed) != dst.pixel_representation()
         {
             return Err(error(
                 codec,

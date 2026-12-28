@@ -174,7 +174,11 @@ impl GradientTable {
 
     #[inline]
     fn quantize(&self, difference: i32) -> i32 {
-        i32::from(self.values[(self.center + difference) as usize])
+        let index = (self.center + difference) as usize;
+        debug_assert!(index < self.values.len());
+        // SAFETY: callers pass differences of reconstructed samples, bounded
+        // by the table center (MAXVAL).
+        unsafe { i32::from(*self.values.get_unchecked(index)) }
     }
 
     // The scan verifies that the gradient table uses the same MAXVAL as
@@ -496,6 +500,53 @@ fn decode_run_interrupt(
     ))
 }
 
+#[inline(always)]
+fn byte_lossless_quantize(value: i32) -> i32 {
+    // RANGE=256 with NEAR=0 reduces T.87's quantizer to a signed byte wrap.
+    (value << 24) >> 24
+}
+
+#[inline(always)]
+fn encode_run_interrupt_byte(
+    w: &mut BitWriter,
+    contexts: &mut [RunContext; 2],
+    run_index: usize,
+    x: i32,
+    ra: i32,
+    rb: i32,
+) -> Result<(), String> {
+    let (typ, error) = if ra == rb {
+        (1usize, byte_lossless_quantize(x - ra))
+    } else {
+        let sign = if rb >= ra { 1 } else { -1 };
+        (0usize, byte_lossless_quantize((x - rb) * sign))
+    };
+    let k = contexts[typ].k();
+    let mapped = contexts[typ].encode_value(error, k, 64);
+    encode_mapped(w, k, mapped, 32 - u32::from(J[run_index]) - 1, 8)
+}
+
+#[inline(always)]
+fn encode_regular_byte(
+    w: &mut BitWriter,
+    ctx: &mut RegularContext,
+    qs: i32,
+    x: i32,
+    ra: i32,
+    rb: i32,
+    rc: i32,
+) {
+    let sign_mask = qs >> 31;
+    let bias = (ctx.bias() ^ sign_mask) - sign_mask;
+    let corrected = correct_prediction(predict(ra, rb, rc) + bias, 255);
+    let error = byte_lossless_quantize(((x - corrected) ^ sign_mask) - sign_mask);
+    let k = ctx.k();
+    let correction = ctx.correction(k);
+    let mapped = map_error(error ^ correction);
+    encode_mapped(w, k, mapped, 32, 8).expect("bounded Golomb parameters");
+    ctx.update(error, 0, 64);
+}
+
 fn encode_run_length(
     w: &mut BitWriter,
     mut run: usize,
@@ -696,11 +747,16 @@ fn append_scan_input(
 
 /// Row sample representation for the single-component lossless encoder.
 trait EncodeMonoSample: Copy {
+    /// True when the source is already 8-bit, so the scan always uses
+    /// MAXVAL=255, NEAR=0 and 8-bit preset constants.
+    const BYTE: bool;
     fn as_u16(self) -> u16;
     fn matching_run(samples: &[Self], reference: u16, near: u16) -> usize;
 }
 
 impl EncodeMonoSample for u16 {
+    const BYTE: bool = false;
+
     #[inline(always)]
     fn as_u16(self) -> u16 {
         self
@@ -713,6 +769,8 @@ impl EncodeMonoSample for u16 {
 }
 
 impl EncodeMonoSample for u8 {
+    const BYTE: bool = true;
+
     #[inline(always)]
     fn as_u16(self) -> u16 {
         u16::from(self)
@@ -760,7 +818,7 @@ fn encode_mono_lossless_typed<S: EncodeMonoSample>(
     let mut run_contexts = [RunContext::new(0, range), RunContext::new(1, range)];
     let mut run_index = 0usize;
     let stride = c.width + 2;
-    let mut stack_lines = [0u16; 32];
+    let mut stack_lines = [0u16; 260];
     let mut allocated_lines;
     let lines = if stride * 2 <= stack_lines.len() {
         &mut stack_lines[..stride * 2]
@@ -808,18 +866,30 @@ fn encode_mono_lossless_typed<S: EncodeMonoSample>(
                     x += run;
                 } else {
                     let pos = x + run;
-                    encode_run_interrupt(
-                        &mut writer,
-                        &mut run_contexts,
-                        run_index,
-                        i32::from(input_row[pos].as_u16()),
-                        i32::from(ra),
-                        i32::from(previous[pos + 1]),
-                        &c,
-                        quantizer,
-                        limit,
-                        qbpp,
-                    );
+                    if S::BYTE {
+                        encode_run_interrupt_byte(
+                            &mut writer,
+                            &mut run_contexts,
+                            run_index,
+                            i32::from(input_row[pos].as_u16()),
+                            i32::from(ra),
+                            i32::from(previous[pos + 1]),
+                        )
+                        .expect("bounded run Golomb parameters");
+                    } else {
+                        encode_run_interrupt(
+                            &mut writer,
+                            &mut run_contexts,
+                            run_index,
+                            i32::from(input_row[pos].as_u16()),
+                            i32::from(ra),
+                            i32::from(previous[pos + 1]),
+                            &c,
+                            quantizer,
+                            limit,
+                            qbpp,
+                        );
+                    }
                     run_index = run_index.saturating_sub(1);
                     x = pos + 1;
                     if run != 0 {
@@ -828,19 +898,31 @@ fn encode_mono_lossless_typed<S: EncodeMonoSample>(
                     }
                 }
             } else {
-                encode_regular(
-                    &mut writer,
-                    &mut contexts[qs.unsigned_abs() as usize],
-                    qs,
-                    i32::from(input_row[x].as_u16()),
-                    i32::from(ra),
-                    i32::from(rb),
-                    i32::from(rc),
-                    &c,
-                    quantizer,
-                    limit,
-                    qbpp,
-                );
+                if S::BYTE {
+                    encode_regular_byte(
+                        &mut writer,
+                        &mut contexts[qs.unsigned_abs() as usize],
+                        qs,
+                        i32::from(input_row[x].as_u16()),
+                        i32::from(ra),
+                        i32::from(rb),
+                        i32::from(rc),
+                    );
+                } else {
+                    encode_regular(
+                        &mut writer,
+                        &mut contexts[qs.unsigned_abs() as usize],
+                        qs,
+                        i32::from(input_row[x].as_u16()),
+                        i32::from(ra),
+                        i32::from(rb),
+                        i32::from(rc),
+                        &c,
+                        quantizer,
+                        limit,
+                        qbpp,
+                    );
+                }
                 x += 1;
             }
             ra = current[x];
@@ -867,7 +949,7 @@ fn encode_interleaved<const COMPONENTS: usize, const LOSSLESS: bool>(
     let mut run_contexts = [RunContext::new(0, range), RunContext::new(1, range)];
     let mut run_index = 0usize;
     let stride = c.width + 2;
-    let mut stack_lines = [[0u16; COMPONENTS]; 32];
+    let mut stack_lines = [[0u16; COMPONENTS]; 260];
     let mut allocated_lines;
     let lines = if stride * 2 <= stack_lines.len() {
         &mut stack_lines[..stride * 2]
@@ -1383,7 +1465,7 @@ fn decode_mono_interleaved<T: OutputSample, const BYTE_LOSSLESS: bool>(
     let mut run_contexts = [RunContext::new(0, range), RunContext::new(1, range)];
     let mut run_index = 0usize;
     let stride = c.width + 2;
-    let mut stack_lines = [T::default(); 32];
+    let mut stack_lines = [T::default(); 260];
     let mut allocated_lines;
     let lines = if stride * 2 <= stack_lines.len() {
         &mut stack_lines[..stride * 2]
@@ -1463,7 +1545,7 @@ fn decode_interleaved<
     let mut run_contexts = [RunContext::new(0, range), RunContext::new(1, range)];
     let mut run_index = 0usize;
     let stride = c.width + 2;
-    let mut stack_lines = [[T::default(); COMPONENTS]; 32];
+    let mut stack_lines = [[T::default(); COMPONENTS]; 260];
     let mut allocated_lines;
     let lines = if stride * 2 <= stack_lines.len() {
         &mut stack_lines[..stride * 2]
@@ -1655,6 +1737,7 @@ fn decode_component_line<T: OutputSample, const BYTE_LOSSLESS: bool>(
     let width = c.width;
     previous[0] = previous_left;
     previous[width + 1] = previous[width];
+    let previous: &[T] = previous;
     let mut run_index = run_index;
     let mut x = 0usize;
     let mut ra = previous[1].as_integer();
@@ -1672,12 +1755,13 @@ fn decode_component_line<T: OutputSample, const BYTE_LOSSLESS: bool>(
             if x == width {
                 break;
             }
+            let rb = previous[x + 1].as_integer();
             ra = decode_run_interrupt(
                 reader,
                 run_contexts,
                 run_index,
                 ra,
-                previous[x + 1].as_integer(),
+                rb,
                 c,
                 range,
                 limit,

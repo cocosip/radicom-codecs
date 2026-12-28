@@ -23,7 +23,7 @@ tjhandle Tj3Init(int);
 size_t Tj3JpegBufferSize(int, int, int);
 int EncodeFrame(tjhandle, const void*, int, int, TJPF, int, int, int, int, int,
                 unsigned char*, size_t*, TJCS*);
-int Tj3DecompressHeader3(tjhandle, const unsigned char*, size_t, int*, int*, int*, TJPF*);
+int Tj3DecompressHeader3(tjhandle, const unsigned char*, size_t, int*, int*, int*, TJPF*, int*);
 int DecodeFrame(tjhandle, int, const unsigned char*, size_t, void*, int, TJCS*);
 void Tj3Destroy(tjhandle);
 
@@ -198,10 +198,10 @@ static size_t jpeg(const Frame& f, unsigned syntax, bool encode,
             1, output, &length, &color) != 0) return 0;
         return length <= capacity ? length : 0;
     }
-    int width = 0, height = 0, precision = 0;
-    if (Tj3DecompressHeader3(handle.get(), input, input_size, &precision, &width, &height, &format)
+    int width = 0, height = 0, precision = 0, components = 0;
+    if (Tj3DecompressHeader3(handle.get(), input, input_size, &precision, &width, &height, &format, &components)
         || width != int(f.width) || height != int(f.height)
-        || (format == TJPF_GRAY ? 1u : 3u) != f.samples
+        || unsigned(components) != f.samples
         || unsigned((precision + 7) / 8) != f.storage) return 0;
     const auto bytes = size_t(f.width) * f.height * f.storage * f.samples;
     if (capacity < bytes || DecodeFrame(handle.get(), precision, input, input_size,
