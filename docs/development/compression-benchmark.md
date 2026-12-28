@@ -71,76 +71,76 @@ Keep private corpora and generated results outside version control.
 
 ## Reference run
 
-Measured on December 2, 2026 at Rust source revision `5b95da0`. The host
-used an Intel Core Ultra 9 185H (16 cores, 22 logical CPUs), Windows 11
-build 26300.9974, the High Performance power plan, and rustc 1.99.1
-(`x86_64-pc-windows-msvc`). Three complete Release runs used the default
-codec settings and were pinned to logical CPU 4 (mask `0x10`). The table
-reports the median of the three per-run values for each timing and throughput.
+Measured at Rust source revision `d7dc323` with rustc 1.100.1
+(`x86_64-pc-windows-msvc`). The host used an Intel Core Ultra 9 185H (16 cores,
+22 logical CPUs), Windows 11 build 26300.10251, and the High Performance power
+plan. Three complete Release runs used the default codec settings and were
+pinned to logical CPU 4 (mask `0x10`). The table reports the median of the
+three per-run values for each timing and throughput.
 
 ```text
 image                    syntax                            enc ms    MB/s  ratio    dec ms    MB/s  check
 ------------------------------------------------------------------------------------------------------------
-CT 512x512 16/16         RLE Lossless                         1.5   359.9   0.84       0.5  1123.4  exact
+CT 512x512 16/16         RLE Lossless                         2.1   255.6   0.84       0.8   668.2  exact
 CT 512x512 16/16         JPEG Baseline Process 1        unsupported: codec JPEG Baseline Process 1: sequential JPEG supports 8-bit Process 1 or 8/12-bit Process 2/4 samples
 CT 512x512 16/16         JPEG Extended Process 2/4      unsupported: codec JPEG Extended Process 2/4: sequential JPEG supports 8-bit Process 1 or 8/12-bit Process 2/4 samples
-CT 512x512 16/16         JPEG Lossless Process 14             2.0   257.0   0.71       1.6   333.9  exact
-CT 512x512 16/16         JPEG Lossless Process 14 SV1         2.0   264.0   0.71       1.7   315.6  exact
-CT 512x512 16/16         JPEG-LS Lossless                     4.8   110.2   0.64       5.0   104.7  exact
-CT 512x512 16/16         JPEG-LS Near-Lossless                5.6    93.2   0.50       5.1   102.8  lossy
-CT 512x512 16/16         JPEG 2000 Lossless                  43.7    12.0   0.64      37.8    13.9  exact
-CT 512x512 16/16         JPEG 2000 Lossy                     45.2    11.6   0.06       6.2    84.3  lossy
-CT 512x512 16/16         HTJ2K Lossless                       1.8   294.9   0.65       1.4   375.3  exact
-CT 512x512 16/16         HTJ2K Lossless RPCL                  1.9   279.1   0.65       1.3   406.2  exact
-CT 512x512 16/16         HTJ2K Lossy                          2.0   261.7   0.67       1.5   355.5  lossy
-CR 2048x2048 16/12       RLE Lossless                        32.5   258.1   0.67      19.2   436.9  exact
+CT 512x512 16/16         JPEG Lossless Process 14             2.2   236.2   0.71       1.7   303.5  exact
+CT 512x512 16/16         JPEG Lossless Process 14 SV1         2.2   237.0   0.71       1.9   274.4  exact
+CT 512x512 16/16         JPEG-LS Lossless                     5.5    95.1   0.64       5.7    92.2  exact
+CT 512x512 16/16         JPEG-LS Near-Lossless                6.8    77.0   0.50       6.5    80.7  lossy
+CT 512x512 16/16         JPEG 2000 Lossless                  43.0    12.2   0.64      36.1    14.5  exact
+CT 512x512 16/16         JPEG 2000 Lossy                     44.6    11.8   0.06       5.9    88.3  lossy
+CT 512x512 16/16         HTJ2K Lossless                       1.7   314.7   0.65       1.4   380.3  exact
+CT 512x512 16/16         HTJ2K Lossless RPCL                  1.6   318.1   0.65       1.4   371.0  exact
+CT 512x512 16/16         HTJ2K Lossy                          1.8   289.3   0.45       1.5   350.0  lossy
+CR 2048x2048 16/12       RLE Lossless                        37.2   225.3   0.67      21.5   389.4  exact
 CR 2048x2048 16/12       JPEG Baseline Process 1        unsupported: codec JPEG Baseline Process 1: sequential JPEG supports 8-bit Process 1 or 8/12-bit Process 2/4 samples
-CR 2048x2048 16/12       JPEG Extended Process 2/4           68.0   123.4   0.28      29.9   280.9  lossy
-CR 2048x2048 16/12       JPEG Lossless Process 14            28.3   296.3   0.50      29.1   287.8  exact
-CR 2048x2048 16/12       JPEG Lossless Process 14 SV1        27.6   303.7   0.50      29.5   284.7  exact
-CR 2048x2048 16/12       JPEG-LS Lossless                    80.2   104.6   0.42      86.4    97.1  exact
-CR 2048x2048 16/12       JPEG-LS Near-Lossless              100.4    83.6   0.27      86.9    96.5  lossy
-CR 2048x2048 16/12       JPEG 2000 Lossless                 494.2    17.0   0.40     444.7    18.9  exact
-CR 2048x2048 16/12       JPEG 2000 Lossy                    520.9    16.1   0.06      95.0    88.3  lossy
-CR 2048x2048 16/12       HTJ2K Lossless                      27.1   310.1   0.42      19.9   421.1  exact
-CR 2048x2048 16/12       HTJ2K Lossless RPCL                 26.9   311.5   0.42      19.7   426.3  exact
-CR 2048x2048 16/12       HTJ2K Lossy                         30.3   277.3   0.43      22.5   372.8  lossy
-MG 3328x4096 16/12       RLE Lossless                       105.5   258.3   0.67      57.5   473.8  exact
+CR 2048x2048 16/12       JPEG Extended Process 2/4           71.1   118.0   0.28      29.6   283.8  lossy
+CR 2048x2048 16/12       JPEG Lossless Process 14            28.4   295.3   0.50      28.9   290.4  exact
+CR 2048x2048 16/12       JPEG Lossless Process 14 SV1        26.5   316.1   0.50      28.5   294.6  exact
+CR 2048x2048 16/12       JPEG-LS Lossless                    73.6   113.9   0.42      85.4    98.2  exact
+CR 2048x2048 16/12       JPEG-LS Near-Lossless               98.4    85.2   0.27      68.0   123.3  lossy
+CR 2048x2048 16/12       JPEG 2000 Lossless                 469.7    17.9   0.40     419.0    20.0  exact
+CR 2048x2048 16/12       JPEG 2000 Lossy                    491.4    17.1   0.06     103.2    81.2  lossy
+CR 2048x2048 16/12       HTJ2K Lossless                      30.2   278.2   0.42      20.2   415.6  exact
+CR 2048x2048 16/12       HTJ2K Lossless RPCL                 29.4   284.9   0.42      20.1   416.9  exact
+CR 2048x2048 16/12       HTJ2K Lossy                         29.8   281.3   0.20      20.6   406.3  lossy
+MG 3328x4096 16/12       RLE Lossless                       116.4   234.3   0.67      60.5   450.4  exact
 MG 3328x4096 16/12       JPEG Baseline Process 1        unsupported: codec JPEG Baseline Process 1: sequential JPEG supports 8-bit Process 1 or 8/12-bit Process 2/4 samples
-MG 3328x4096 16/12       JPEG Extended Process 2/4          204.6   133.2   0.28      85.9   317.3  lossy
-MG 3328x4096 16/12       JPEG Lossless Process 14            84.3   323.6   0.50      96.7   282.0  exact
-MG 3328x4096 16/12       JPEG Lossless Process 14 SV1        91.4   298.3   0.50     100.3   271.7  exact
-MG 3328x4096 16/12       JPEG-LS Lossless                   281.3    96.9   0.42     305.1    89.4  exact
-MG 3328x4096 16/12       JPEG-LS Near-Lossless              326.2    83.6   0.27     286.7    95.1  lossy
-MG 3328x4096 16/12       JPEG 2000 Lossless                1754.7    15.5   0.40    1550.8    17.6  exact
-MG 3328x4096 16/12       JPEG 2000 Lossy                   1703.6    16.0   0.06     341.8    79.8  lossy
-MG 3328x4096 16/12       HTJ2K Lossless                     101.0   269.9   0.42      71.7   380.4  exact
-MG 3328x4096 16/12       HTJ2K Lossless RPCL                101.9   267.5   0.42      74.3   367.1  exact
-MG 3328x4096 16/12       HTJ2K Lossy                        115.1   236.8   0.43      84.1   324.3  lossy
-US 640x480 8/8 RGB       RLE Lossless                         3.1   294.6   0.84       1.1   834.3  -
-US 640x480 8/8 RGB       JPEG Baseline Process 1              3.2   290.4   0.06       1.8   524.2  -
-US 640x480 8/8 RGB       JPEG Extended Process 2/4            3.1   293.7   0.06       1.8   517.2  -
-US 640x480 8/8 RGB       JPEG Lossless Process 14             4.8   193.8   0.54       3.3   280.8  -
-US 640x480 8/8 RGB       JPEG Lossless Process 14 SV1         5.0   185.6   0.54       3.3   278.3  -
-US 640x480 8/8 RGB       JPEG-LS Lossless                    13.8    66.9   0.39      14.2    65.1  -
-US 640x480 8/8 RGB       JPEG-LS Near-Lossless               20.1    45.8   0.16      13.0    71.1  -
-US 640x480 8/8 RGB       JPEG 2000 Lossless                  46.5    19.8   0.25      40.0    23.0  -
-US 640x480 8/8 RGB       JPEG 2000 Lossy                     28.6    32.2   0.06      14.7    62.9  -
-US 640x480 8/8 RGB       HTJ2K Lossless                       5.7   161.8   0.28       4.4   207.9  -
-US 640x480 8/8 RGB       HTJ2K Lossless RPCL                  5.5   166.7   0.28       4.0   229.7  -
-US 640x480 8/8 RGB       HTJ2K Lossy                          5.1   180.4   0.13       3.7   252.4  -
-SC 1024x768 8/8          RLE Lossless                         1.7   458.6   0.84       0.3  2643.5  exact
-SC 1024x768 8/8          JPEG Baseline Process 1              3.6   216.3   0.16       1.8   438.9  lossy
-SC 1024x768 8/8          JPEG Extended Process 2/4            3.6   216.2   0.16       1.8   445.8  lossy
-SC 1024x768 8/8          JPEG Lossless Process 14             3.6   221.5   0.57       2.6   301.8  exact
-SC 1024x768 8/8          JPEG Lossless Process 14 SV1         3.6   216.0   0.57       2.6   304.0  exact
-SC 1024x768 8/8          JPEG-LS Lossless                    10.6    74.5   0.42      10.5    75.2  exact
-SC 1024x768 8/8          JPEG-LS Near-Lossless               15.8    49.9   0.18      10.7    73.4  lossy
-SC 1024x768 8/8          JPEG 2000 Lossless                  51.8    15.2   0.38      45.9    17.1  exact
-SC 1024x768 8/8          JPEG 2000 Lossy                     51.3    15.3   0.06      11.2    70.0  lossy
-SC 1024x768 8/8          HTJ2K Lossless                       5.1   154.0   0.41       3.1   253.3  exact
-SC 1024x768 8/8          HTJ2K Lossless RPCL                  4.6   170.8   0.41       3.1   250.7  exact
-SC 1024x768 8/8          HTJ2K Lossy                          6.1   129.5   0.39       3.7   215.3  lossy
+MG 3328x4096 16/12       JPEG Extended Process 2/4          228.7   119.2   0.28      84.7   321.7  lossy
+MG 3328x4096 16/12       JPEG Lossless Process 14            77.7   351.0   0.50      91.3   298.7  exact
+MG 3328x4096 16/12       JPEG Lossless Process 14 SV1        77.9   350.2   0.50      90.7   300.5  exact
+MG 3328x4096 16/12       JPEG-LS Lossless                   239.4   113.9   0.42     277.7    98.2  exact
+MG 3328x4096 16/12       JPEG-LS Near-Lossless              323.3    84.3   0.27     249.2   109.4  lossy
+MG 3328x4096 16/12       JPEG 2000 Lossless                1542.9    17.7   0.40    1678.6    16.2  exact
+MG 3328x4096 16/12       JPEG 2000 Lossy                   1626.6    16.8   0.06     341.4    79.9  lossy
+MG 3328x4096 16/12       HTJ2K Lossless                     111.3   244.9   0.42      76.0   358.7  exact
+MG 3328x4096 16/12       HTJ2K Lossless RPCL                110.6   246.6   0.42      76.4   356.9  exact
+MG 3328x4096 16/12       HTJ2K Lossy                        108.1   252.1   0.19      77.6   351.5  lossy
+US 640x480 8/8 RGB       RLE Lossless                         3.7   247.2   0.84       1.2   761.0  -
+US 640x480 8/8 RGB       JPEG Baseline Process 1              3.6   257.2   0.06       2.0   464.1  -
+US 640x480 8/8 RGB       JPEG Extended Process 2/4            3.6   253.8   0.06       1.8   515.2  -
+US 640x480 8/8 RGB       JPEG Lossless Process 14             5.3   175.1   0.54       3.6   256.0  -
+US 640x480 8/8 RGB       JPEG Lossless Process 14 SV1         5.1   179.4   0.54       3.6   257.6  -
+US 640x480 8/8 RGB       JPEG-LS Lossless                    12.2    75.6   0.39      12.5    74.0  -
+US 640x480 8/8 RGB       JPEG-LS Near-Lossless               16.3    56.6   0.16      11.1    82.8  -
+US 640x480 8/8 RGB       JPEG 2000 Lossless                  41.0    22.5   0.25      34.8    26.5  -
+US 640x480 8/8 RGB       JPEG 2000 Lossy                     27.3    33.8   0.06      12.9    71.3  -
+US 640x480 8/8 RGB       HTJ2K Lossless                       5.5   166.8   0.28       4.1   223.7  -
+US 640x480 8/8 RGB       HTJ2K Lossless RPCL                  5.2   178.3   0.28       3.9   234.9  -
+US 640x480 8/8 RGB       HTJ2K Lossy                          3.2   290.7   0.01       2.0   452.7  -
+SC 1024x768 8/8          RLE Lossless                         2.3   348.1   0.84       0.2  4123.9  exact
+SC 1024x768 8/8          JPEG Baseline Process 1              4.1   192.4   0.16       1.8   431.3  lossy
+SC 1024x768 8/8          JPEG Extended Process 2/4            4.0   195.6   0.16       1.8   426.0  lossy
+SC 1024x768 8/8          JPEG Lossless Process 14             4.0   198.8   0.57       3.0   258.6  exact
+SC 1024x768 8/8          JPEG Lossless Process 14 SV1         4.2   188.7   0.57       3.1   254.8  exact
+SC 1024x768 8/8          JPEG-LS Lossless                     8.6    91.0   0.42       7.9    99.3  exact
+SC 1024x768 8/8          JPEG-LS Near-Lossless               15.4    51.2   0.18       9.2    85.9  lossy
+SC 1024x768 8/8          JPEG 2000 Lossless                  48.7    16.2   0.38      43.1    18.3  exact
+SC 1024x768 8/8          JPEG 2000 Lossy                     50.0    15.7   0.06      10.8    72.9  lossy
+SC 1024x768 8/8          HTJ2K Lossless                       5.2   151.5   0.41       3.2   247.9  exact
+SC 1024x768 8/8          HTJ2K Lossless RPCL                  5.0   158.1   0.41       3.1   255.9  exact
+SC 1024x768 8/8          HTJ2K Lossy                          3.4   232.5   0.02       1.9   415.7  lossy
 ```
 
 All three runs measured 56 of the 60 image and syntax combinations. The
@@ -148,28 +148,27 @@ four unsupported cases are the two sequential JPEG syntaxes for the
 16-bit CT image and baseline JPEG for the 12-bit CR and MG images.
 All 28 measured lossless grayscale cases reproduced the source bytes.
 
-### Comparison with the November 26 snapshot
+### Comparison with the previous published snapshot
 
-The published November 26 snapshot used revision `216a565` plus the local
-benchmark change. Encode and decode took less time in the December 2
-snapshot for all 56 comparable cases. The snapshots came from separate
-sessions without background-load or CPU-frequency measurements. The three
-December runs alone measured 91.5 to 108.5 ms for MG HTJ2K lossless encoding
-on the same logical CPU. The timing differences between snapshots can
-include both implementation changes and machine variation.
+At the displayed precision, the previous snapshot used revision `5b95da0` and
+this one uses revision `d7dc323`. Encode was faster in 30 of the 56 comparable
+cases and decode in 29; 25 improved in both directions. The remaining cases
+moved within the expected run-to-run machine variation. RLE is unchanged
+between the two revisions and is included as a control: its times also moved,
+showing that absolute milliseconds are host-load dependent.
 
-| Image | Transfer syntax | November 26 encode / decode (ms) | December 2 encode / decode (ms) |
+| Image | Transfer syntax | `5b95da0` encode / decode (ms) | `d7dc323` encode / decode (ms) |
 | --- | --- | ---: | ---: |
-| CT 512x512 16/16 | JPEG-LS Lossless | 43.1 / 42.2 | 4.8 / 5.0 |
-| MG 3328x4096 16/12 | JPEG Extended Process 2/4 | 507.0 / 1962.6 | 204.6 / 85.9 |
-| MG 3328x4096 16/12 | JPEG-LS Lossless | 2199.7 / 2381.5 | 281.3 / 305.1 |
-| MG 3328x4096 16/12 | JPEG 2000 Lossless | 2435.7 / 2308.1 | 1754.7 / 1550.8 |
-| MG 3328x4096 16/12 | HTJ2K Lossless | 718.3 / 489.4 | 101.0 / 71.7 |
+| SC 1024x768 8/8 | JPEG-LS Lossless | 10.6 / 10.5 | 8.6 / 7.9 |
+| US 640x480 8/8 RGB | JPEG-LS Near-Lossless | 20.1 / 13.0 | 16.3 / 11.1 |
+| MG 3328x4096 16/12 | JPEG-LS Lossless | 281.3 / 305.1 | 239.4 / 277.7 |
+| MG 3328x4096 16/12 | JPEG-LS Near-Lossless | 326.2 / 286.7 | 323.3 / 249.2 |
+| MG 3328x4096 16/12 | HTJ2K Lossless | 101.0 / 71.7 | 111.3 / 76.0 |
+| CR 2048x2048 16/12 | RLE Lossless | 32.5 / 19.2 | 37.2 / 21.5 |
 
-At the displayed precision, 54 of the 56 ratios matched the older
-snapshot. On the 8-bit SC image, both sequential JPEG ratios were 0.14
-in the older snapshot and 0.16 in all three December runs. These ratios
-come from encoded payload lengths and have no timing component.
+At the displayed precision, payload ratios match the previous snapshot for 51
+of the 56 cases. The five changed ratios are the HTJ2K Lossy rows, where the
+current lossy quality configuration produces smaller payloads.
 
 ## Comparing with other implementations
 
@@ -177,8 +176,8 @@ Follow [DICOM Codec Performance and Validation](codec-performance-validation.md)
 for native-reference acceptance. It specifies raw frame extraction, matching
 codec parameters, same-core interleaved timing, shared codestreams, byte
 comparisons, and the applicable performance limits. The
-[fo-dicom.Codecs report](codec-performance-results-2026-12-01.md) records
-the measured results on real DICOM inputs.
+[Rust and C/C++ codec benchmark report](codec-performance-results.md) records
+the measured results on the fixed DICOM corpus against the native reference.
 
 The dataset benchmark includes dataset copying and Pixel Data assembly.
 A direct frame comparison must use matching operation boundaries and record

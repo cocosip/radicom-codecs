@@ -85,27 +85,28 @@ encode. The override accepts up to 65,531 ASCII bytes.
 
 `radicom-bench` measures encode and decode throughput per transfer syntax on
 deterministic synthetic images. It also accepts local uncompressed DICOM files
-with `--corpus`. The table shows the December 2, 2026 Release measurements on
-a 512x512 signed 16-bit CT image with an Intel Core Ultra 9 185H and Windows 11.
+with `--corpus`. The table shows the Release measurements at revision
+`d7dc323` on a 512x512 signed 16-bit CT image with an Intel Core Ultra 9 185H
+and Windows 11.
 
 | Transfer syntax | Encode MB/s | Ratio | Decode MB/s |
 | --- | ---: | ---: | ---: |
-| RLE Lossless | 359.9 | 0.84 | 1123.4 |
-| JPEG Lossless Process 14 | 257.0 | 0.71 | 333.9 |
-| JPEG Lossless Process 14 SV1 | 264.0 | 0.71 | 315.6 |
-| JPEG-LS Lossless | 110.2 | 0.64 | 104.7 |
-| JPEG-LS Near-Lossless | 93.2 | 0.50 | 102.8 |
-| JPEG 2000 Lossless | 12.0 | 0.64 | 13.9 |
-| JPEG 2000 Lossy | 11.6 | 0.06 | 84.3 |
-| HTJ2K Lossless | 294.9 | 0.65 | 375.3 |
-| HTJ2K Lossless RPCL | 279.1 | 0.65 | 406.2 |
-| HTJ2K Lossy | 261.7 | 0.67 | 355.5 |
+| RLE Lossless | 255.6 | 0.84 | 668.2 |
+| JPEG Lossless Process 14 | 236.2 | 0.71 | 303.5 |
+| JPEG Lossless Process 14 SV1 | 237.0 | 0.71 | 274.4 |
+| JPEG-LS Lossless | 95.1 | 0.64 | 92.2 |
+| JPEG-LS Near-Lossless | 77.0 | 0.50 | 80.7 |
+| JPEG 2000 Lossless | 12.2 | 0.64 | 14.5 |
+| JPEG 2000 Lossy | 11.8 | 0.06 | 88.3 |
+| HTJ2K Lossless | 314.7 | 0.65 | 380.3 |
+| HTJ2K Lossless RPCL | 318.1 | 0.65 | 371.0 |
+| HTJ2K Lossy | 289.3 | 0.45 | 350.0 |
 
 Sequential JPEG has no row for this 16-bit image. MB/s uses raw pixel bytes
 per second. The ratio divides encoded frame payload bytes by raw pixel bytes.
 
 - [Compression-speed benchmark](docs/development/compression-benchmark.md) covers the five-image matrix and timing protocol.
-- [fo-dicom.Codecs benchmark and interoperability report](docs/development/codec-performance-results-2026-12-01.md) covers real DICOM inputs, byte comparisons, and same-core timing.
+- [Rust and C/C++ codec benchmark report](docs/development/codec-performance-results.md) covers the fixed DICOM corpus, byte comparisons, and timing against the pinned native reference.
 
 ## Workspace layout
 

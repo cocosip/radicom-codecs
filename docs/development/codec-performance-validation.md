@@ -655,7 +655,7 @@ One `compare` process times Rust before the native codec for every case, so a ra
 
 Report one row per transfer syntax and direction: cases compared, cases with identical encoded bytes or decoded pixels, cases within the limit, and the worst ratio. A family without a C/C++ reference, such as RLE, is reported as a Rust-only round-trip result and is excluded from the ratio gate.
 
-See the [2026-12-01 Windows x64 comparison](codec-performance-results-2026-12-01.md) for measured codec timings, binary comparisons, and interoperability results against the pinned fo-dicom.Codecs source.
+See the [Windows x64 codec benchmark and interoperability results](codec-performance-results.md) for measured codec timings, binary comparisons, and interoperability results on the fixed DICOM corpus against the pinned native reference.
 
 Follow the [fo-dicom.Codecs reference build](#fo-dicomcodecs-reference-build) to prepare the matching managed and native code. Pass the reference source directory and any additional DICOM test directories to the local validation harness at runtime. The caller chooses the number and locations of the additional directories for each run. Record absolute paths in the local run configuration. Use corpus identifiers and repository-relative paths in published reports and examples. Prepare the frame manifest and buffers described above and share them between both implementations. External-reference harnesses and private corpora are maintained locally and require setup on each machine.
 
