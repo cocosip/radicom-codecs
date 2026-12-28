@@ -641,9 +641,9 @@ Implementation changes are confined to:
 - Add focused tests beside each private module and a facade/transcoder test under
   `crates/radicom-codecs/tests/` for public behavior.
 - Keep all fo-dicom interoperability harnesses, samples, generated streams and
-  raw comparison outputs under the ignored `.interop/` directory. They must not
-  be staged or committed. Portable Rust-only unit and integration tests remain
-  in their owning crates.
+  raw comparison outputs outside version control. They must not be staged or
+  committed. Portable Rust-only unit and integration tests remain in their
+  owning crates.
 
 No Cargo dependency is required for the core implementation. Any future pure
 Rust helper dependency requires a separate license, audit, and benchmark review;

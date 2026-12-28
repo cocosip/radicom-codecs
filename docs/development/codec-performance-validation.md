@@ -78,10 +78,12 @@ JPEG 2000 codestreams can include a COM marker (`0xFF64`). A difference in its t
 
 Rust defaults to `radicom-codecs <version>`. Cargo supplies the package version at build time. For HTJ2K binary tests, read the exact COM text from a reference codestream and set `RADICOM_HTJ2K_COM` before starting the Rust process. The process reads the variable on its first HTJ2K encode. For the pinned OpenJPH 0.32.0 build, use `OpenJPH Ver 0.32.0.`, including the final period.
 
+Set `$nativeExe` to the native reference executable built in [Build the C/C++ reference executable](#build-the-cc-reference-executable).
+
 ```powershell
 $env:RADICOM_HTJ2K_COM = 'OpenJPH Ver 0.32.0.'
 target/release/radicom-codec-benchmarks.exe compare benchmarks/fixtures `
-    .interop/benchmarks-native/radicom-native-bench.exe 10 htj2k_lossless
+    $nativeExe 10 htj2k_lossless
 Remove-Item Env:RADICOM_HTJ2K_COM
 ```
 
@@ -123,7 +125,7 @@ For optimization, freeze the pre-change Rust encoder and decoder, the reference 
 - Report pass, fail, inconclusive, missing, and incompatible reference cases. Use aggregate performance figures to show trends. The acceptance gate applies to each frame, syntax, configuration, and direction.
 - Optimize cases that remain above the tolerance. Rerun the family's full matrix and byte checks after changing codec behavior or performance.
 - Test both public DICOM paths. Decode Rust-encoded files with fo-dicom and fo-dicom-encoded files with Rust. Check the transfer syntax, frame boundaries, Pixel Data, dimensions, bit depth, signedness, Photometric Interpretation, and Planar Configuration. Include existing streams and boundary parameters. Run formatting, Clippy, workspace tests, and rustdoc after the interoperability checks. Record which platforms were checked.
-- Archive the extraction manifest, build and codec settings, input and codestream hashes, per-round data, summaries, byte differences, and interoperability results in the ignored `.interop/` directory. Exclude source DICOM files, extracted pixels, and patient metadata from shared replay packages.
+- Archive the extraction manifest, build and codec settings, input and codestream hashes, per-round data, summaries, byte differences, and interoperability results in a local directory outside version control. Exclude source DICOM files, extracted pixels, and patient metadata from shared replay packages.
 
 ## Notes from Earlier Tests
 
@@ -357,7 +359,7 @@ Of 1,886 distinct input/direction measurements, 323 received three additional pa
 | .203 | Encode | 301 | 0 | 0 | 1.048 |
 | .203 | Decode | 295 | 6 | 0 | 1.275 |
 
-Encoding met the gate for all applicable cases. Decoding passed 1,104 of 1,125 cases. The slowest relative decode was frame `F00138`, a 1890-by-2457 12-bit monochrome image using .202. Rust took 19.15 ms and OpenJPH took 14.56 ms. The two inconclusive .201 decodes were `F00164` and `F00378`. Per-frame measurements are in the local `.interop/htj2k-root-cause/performance-results.tsv`.
+Encoding met the gate for all applicable cases. Decoding passed 1,104 of 1,125 cases. The slowest relative decode was frame `F00138`, a 1890-by-2457 12-bit monochrome image using .202. Rust took 19.15 ms and OpenJPH took 14.56 ms. The two inconclusive .201 decodes were `F00164` and `F00378`.
 
 #### HTJ2K stripe reconstruction and cleanup retest
 
@@ -393,7 +395,7 @@ The Release build passed all 293 public DICOM file/syntax configurations, 48 add
 
 The three full round pairs triggered 353 reverse-order retests. Short or unstable timings triggered 131 longer retests. Nine remaining cases received three further round pairs at five times the longer operation counts. Results include every valid round. The previously unresolved `F00313` .202 decode took 5.353 ms in Rust and 5.547 ms in OpenJPH (0.96491). The slowest relative decode was `F00334` .203 at 3.196 ms versus 3.045 ms (1.04985). All applicable decodes passed the per-frame gate on this machine.
 
-The sole performance failure was `F00378` .203 encode, an 800-by-1422 RGB8 frame. Six final paired rounds at 100 encodes per round produced ratios of 1.06458 and 1.08916 in consecutive three-pair batches. The operation-weighted means across all valid rounds were 29.291 ms for Rust and 27.444 ms for OpenJPH (1.06729). No classifications remained inconclusive. The archived timings, pixels comparison table and binaries are under `.interop/htj2k-root-cause/optimization/native-stripes/`.
+The sole performance failure was `F00378` .203 encode, an 800-by-1422 RGB8 frame. Six final paired rounds at 100 encodes per round produced ratios of 1.06458 and 1.08916 in consecutive three-pair batches. The operation-weighted means across all valid rounds were 29.291 ms for Rust and 27.444 ms for OpenJPH (1.06729). No classifications remained inconclusive.
 
 #### HTJ2K quantization and cleanup retest
 
@@ -403,7 +405,7 @@ For irreversible AVX2 blocks at least 16 columns wide with a positive cleanup bi
 
 Two inverse 9/7 row experiments passed through the frame benchmark. On `F00334`, combining scaling and interleaving with adjacent lifts measured 3.221 ms versus 3.219 ms for the previous decoder. A single AVX2 scan across all four lifts measured 3.696 ms versus 3.212 ms. The release decoder retains the preceding implementation.
 
-The release matrix passed 1,125/1,125 decodes and 1,124/1,125 encodes. The previously failing `F00378` .203 encode measured 27.124 ms versus 28.254 ms for OpenJPH (0.96001). The remaining `F00133` .203 encode measured 43.758 ms versus 40.859 ms across all rounds (1.07095). Its final two three-pair batches measured 0.94670 and 1.02811, leaving the classification inconclusive. The release timing DLL SHA-256 was `C88A81C84978397FFC19100BAF7F720E4C5A966559AC4A1C14E1A8745E7891C6`. Raw measurements and classifications are in `.interop/htj2k-root-cause/optimization/encode-stages/`.
+The release matrix passed 1,125/1,125 decodes and 1,124/1,125 encodes. The previously failing `F00378` .203 encode measured 27.124 ms versus 28.254 ms for OpenJPH (0.96001). The remaining `F00133` .203 encode measured 43.758 ms versus 40.859 ms across all rounds (1.07095). Its final two three-pair batches measured 0.94670 and 1.02811, leaving the classification inconclusive. The release timing DLL SHA-256 was `C88A81C84978397FFC19100BAF7F720E4C5A966559AC4A1C14E1A8745E7891C6`.
 
 #### Classic JPEG 2000 before and after the local fo-dicom HTJ2K changes
 
@@ -416,11 +418,11 @@ Both encoders consumed the same extracted Pixel Data. Both readers decoded both 
 | .90 lossless | 410 | 410 | 227 / 183 | 2 |
 | .91 lossy | 299 | 299 | 146 / 153 | 2 |
 
-All lossless samples matched the shared source. Both versions rejected the same two 3-by-3 inputs (`F00010` and `F00091`) for each syntax. The extension corpus contributed 77 lossless and 49 lossy comparisons. Old and patched native DLL SHA-256 values were respectively `9AC65C61B86AC824C7EFB2D4A69D22CFCAAD283A7E2731811A70E672C8300842` and `13A73B1ED8CF5D6D1237BF249B2A7C4CE482F163426E035B0DFD77C1B483C2D4`. The local report is `.interop/htj2k-root-cause/fo-classic-ab/frame-comparison.tsv`.
+All lossless samples matched the shared source. Both versions rejected the same two 3-by-3 inputs (`F00010` and `F00091`) for each syntax. The extension corpus contributed 77 lossless and 49 lossy comparisons. Old and patched native DLL SHA-256 values were respectively `9AC65C61B86AC824C7EFB2D4A69D22CFCAAD283A7E2731811A70E672C8300842` and `13A73B1ED8CF5D6D1237BF249B2A7C4CE482F163426E035B0DFD77C1B483C2D4`.
 
-Five distinct inputs ran in both directions for both syntaxes against the actual stock and patched native DLLs, with the same frame adapter. Each operation first reproduced the expected public bytes. Three independent paired rounds alternated implementation order on logical CPU 4. Three operations with single-round ratios above 1.05 received three reverse-order retest pairs. Across the 20 operations the aggregate patched/stock ratios ranged from 0.99416 to 1.01815. The largest was `F00009` .90 encode at 39.148 ms patched versus 38.450 ms stock. Per-round results are under `.interop/htj2k-root-cause/fo-classic-ab/timings.tsv`.
+Five distinct inputs ran in both directions for both syntaxes against the actual stock and patched native DLLs, with the same frame adapter. Each operation first reproduced the expected public bytes. Three independent paired rounds alternated implementation order on logical CPU 4. Three operations with single-round ratios above 1.05 received three reverse-order retest pairs. Across the 20 operations the aggregate patched/stock ratios ranged from 0.99416 to 1.01815. The largest was `F00009` .90 encode at 39.148 ms patched versus 38.450 ms stock.
 
-With the current Rust decoder, both AVX2 settings and fo-dicom agreed on all available public outputs. Enabling MCT and the photometric metadata update in the Rust encoder aligned its settings with fo-dicom and produced identical codestreams through EOC on all 709 comparable configurations. The four configurations without reference encoder output also passed cross-decoding on Rust-produced streams. The public results are in `.interop/htj2k-root-cause/classic-matched/public.tsv`.
+With the current Rust decoder, both AVX2 settings and fo-dicom agreed on all available public outputs. Enabling MCT and the photometric metadata update in the Rust encoder aligned its settings with fo-dicom and produced identical codestreams through EOC on all 709 comparable configurations. The four configurations without reference encoder output also passed cross-decoding on Rust-produced streams.
 
 The separate Rust/OpenJPEG pilot on the same five distinct inputs found `F00133` .90 decode at 610.521 ms for Rust AVX2 versus 577.893 ms for OpenJPEG (1.05646, target below 1.00). With AVX2 disabled the same frame took 609.380 ms (1.05449, target at most 1.05). These three-pair pilot results do not establish full-matrix performance on the expanded corpus.
 
@@ -430,7 +432,7 @@ On the 1593-by-2430 grayscale frame, 2,437 of 2,500 classic lossless decode samp
 
 For HTJ2K lossy encoding, 1,099 of 2,500 samples landed in the cleanup row kernel and 305 in the MagSgn writer's single-field method. The AVX2 encoder combines both halves of a long quad into one writer call when each half fits in 32 bits. In three independent round pairs on logical CPU 4, with 20 encodes per round, Rust took 36.49 ms and OpenJPH took 43.42 ms per frame (0.84038). This is a single-frame result.
 
-Public DICOM tests on the updated binaries matched all 709 available classic reference codestreams through EOC with both AVX2 settings. The four configurations without a reference encoding again passed cross-decoding of Rust output. For HTJ2K all 1,125 codestream pairs matched through EOC after COM removal, both readers agreed on decoded samples and layout, and both lossless syntaxes recovered all 412 source frames. Results and individual timings are archived under `.interop/htj2k-root-cause/optimization/f133-profile/`.
+Public DICOM tests on the updated binaries matched all 709 available classic reference codestreams through EOC with both AVX2 settings. The four configurations without a reference encoding again passed cross-decoding of Rust output. For HTJ2K all 1,125 codestream pairs matched through EOC after COM removal, both readers agreed on decoded samples and layout, and both lossless syntaxes recovered all 412 source frames.
 
 ### Windows x64 reference and interoperability retest, 2026-12-01
 
@@ -448,9 +450,9 @@ Fresh extraction produced 413 frames from 101 files, including all 78 frames fro
 
 Both fo-dicom builds and both Rust AVX2 settings agreed on the 709 comparable classic configurations. Both fo-dicom builds rejected the same two 3-by-3 inputs for each classic syntax. Both readers decoded the Rust outputs for those four configurations. HTJ2K covered 293 public file/syntax configurations. All four encoder/decoder combinations produced identical complete native Pixel Data, including DICOM padding, for every HTJ2K configuration. The HTJ2K encoder comments carry `OpenJPH Ver 0.32.0.` in the reference and `OpenJPH Ver 0.21.2.` in Rust. The complete encapsulated Pixel Data differs on every HTJ2K configuration, and all 1,125 codestreams match through EOC after removing COM. Decoded layout agreed. Each new HTJ2K frame had either no tail or a single zero DICOM alignment byte. The additional 48 layout checks and the cross-decode of three historical files with excessive tails also passed. Re-encoding the historical sample removed 1,015,088 bytes after EOC for each lossless syntax and 438,786 bytes for the lossy syntax. Each new codestream had the same structural length as its historical counterpart.
 
-The fo-dicom source suite passed all 75 tests. The stock build failed two of those cases by using 16-bit codestream precision for 8-bit and 12-bit stored samples. Rust formatting, Clippy, workspace tests, and rustdoc passed. The run configuration, extraction manifest, frame hashes, and interoperability results are under `.interop/validation-20261201/`. `encoded-byte-exact.tsv` records the encapsulated Pixel Data, complete codestream and COM-excluded comparisons. `decoded-pixel-data-exact.tsv` records the full native Pixel Data hash for each decoder and input.
+The fo-dicom source suite passed all 75 tests. The stock build failed two of those cases by using 16-bit codestream precision for 8-bit and 12-bit stored samples. Rust formatting, Clippy, workspace tests, and rustdoc passed.
 
-With `RADICOM_HTJ2K_COM` set to `OpenJPH Ver 0.32.0.`, a fresh run of all 293 HTJ2K file/syntax configurations matched the complete codestream and encapsulated Pixel Data for all 1,125 frames. All four encoder/decoder combinations again returned identical native Pixel Data. The matching hashes and byte comparisons are in `.interop/validation-20261201/configured-com/`.
+With `RADICOM_HTJ2K_COM` set to `OpenJPH Ver 0.32.0.`, a fresh run of all 293 HTJ2K file/syntax configurations matched the complete codestream and encapsulated Pixel Data for all 1,125 frames. All four encoder/decoder combinations again returned identical native Pixel Data.
 
 ### Same-core interleaved retest on Windows x64, 2026-12-01
 
@@ -464,9 +466,9 @@ Classic JPEG 2000 completed three separate-process rounds per mode and three int
 | JPEG 2000, AVX2 disabled | 1,342 | 0 | 76 |
 | HTJ2K, automatic dispatch | 2,244 | 0 | 6 |
 
-The 800-by-1422 RGB8 frame `F00377` exceeded the `.90` AVX2 decode limit in both series. Rust took 189.48 ms against OpenJPEG's 180.41 ms in separate processes and 253.04 ms against 225.80 ms in the interleaved series. The six inconclusive HTJ2K configurations were all encodes. Every HTJ2K decode met the limit. The original and interleaved timings, frame comparisons, hashes and logs are in `.interop/retest-20261201/`.
+The 800-by-1422 RGB8 frame `F00377` exceeded the `.90` AVX2 decode limit in both series. Rust took 189.48 ms against OpenJPEG's 180.41 ms in separate processes and 253.04 ms against 225.80 ms in the interleaved series. The six inconclusive HTJ2K configurations were all encodes. Every HTJ2K decode met the limit.
 
-The follow-up isolated `F00377` and used the original separate-process method on logical CPU 4. The same Release binaries decoded the same codestream after verifying the input and output hashes. Each side ran 10 measured decodes in each of six pairs, alternating the starting side. The first three pairs produced a Rust/OpenJPEG median ratio of 0.9138 and the last three produced 0.9154. Across all six new pairs the medians were 165.72 ms for Rust and 180.91 ms for OpenJPEG, a ratio of 0.9160. Including the original three separate-process pairs gives 167.04 ms and 180.55 ms, a ratio of 0.9251. The isolated measurement met the strict `< 1.00` limit in both batches. The earlier measurements remain in the full-run results. Per-pair data is in `.interop/retest-20261201/validated/f00377-90-avx2-separate-retest.tsv`.
+The follow-up isolated `F00377` and used the original separate-process method on logical CPU 4. The same Release binaries decoded the same codestream after verifying the input and output hashes. Each side ran 10 measured decodes in each of six pairs, alternating the starting side. The first three pairs produced a Rust/OpenJPEG median ratio of 0.9138 and the last three produced 0.9154. Across all six new pairs the medians were 165.72 ms for Rust and 180.91 ms for OpenJPEG, a ratio of 0.9160. Including the original three separate-process pairs gives 167.04 ms and 180.55 ms, a ratio of 0.9251. The isolated measurement met the strict `< 1.00` limit in both batches. The earlier measurements remain in the full-run results.
 
 ## Running the Checks
 
@@ -474,7 +476,7 @@ Use the [standalone codec benchmark](../../benchmarks/README.md) to reproduce Ru
 
 ### Standalone frame benchmark
 
-The `benchmarks/` Cargo project is the executable form of this protocol for the fixed 24-fixture corpus. Every input comes from `benchmarks/fixtures/`. Both executables are built from source with the steps below; `.interop/` only receives build output and run archives that those steps regenerate.
+The `benchmarks/` Cargo project is the executable form of this protocol for the fixed 24-fixture corpus. Every input comes from `benchmarks/fixtures/`. Both executables are built from source with the steps below.
 
 #### Build the C/C++ reference executable
 
@@ -486,14 +488,14 @@ Open a Visual Studio Developer PowerShell for x64 with the Desktop C++ workload 
 benchmarks/reference/build.ps1 -FoCodecs $foCodecs -NativeDll $nativeDll
 ```
 
-The script compiles `native.cpp` and the 22 OpenJPEG C files from the checkout with `cl /O2 /MD` and links them against `Dicom.Native.lib`. It writes `.interop/benchmarks-native/radicom-native-bench.exe` with a copy of the DLL beside it. `.interop/` is git-ignored, so the executable is a build product: always create it with this command instead of copying a binary from another run, and re-run the command after changing `native.cpp`, the reference checkout or the build options.
+The script compiles `native.cpp` and the 22 OpenJPEG C files from the checkout with `cl /O2 /MD` and links them against `Dicom.Native.lib`. It writes the executable and a copy of the DLL to a local, untracked build directory; set `$nativeExe` to that executable. Always create it with this command instead of copying a binary from another run, and re-run the command after changing `native.cpp`, the reference checkout or the build options.
 
 Confirm what will run:
 
 ```powershell
-dumpbin /imports .interop/benchmarks-native/radicom-native-bench.exe |
+dumpbin /imports $nativeExe |
     Select-String Dicom.Native.dll
-Get-FileHash .interop/benchmarks-native/radicom-native-bench.exe -Algorithm SHA256
+Get-FileHash $nativeExe -Algorithm SHA256
 Get-FileHash $nativeDll -Algorithm SHA256
 ```
 
@@ -548,7 +550,7 @@ Run the paired comparison with the HTJ2K comment override:
 ```powershell
 $env:RADICOM_HTJ2K_COM = 'OpenJPH Ver 0.32.0.'
 target/release/radicom-codec-benchmarks.exe compare benchmarks/fixtures `
-    .interop/benchmarks-native/radicom-native-bench.exe 10 all
+    $nativeExe 10 all
 ```
 
 Both implementations run in one worker process and are invoked synchronously per case on preloaded frames. The native executable is one long-lived child process fed frame bytes over a binary pipe; process startup, file I/O, pipe transfer and one warm-up call per case stay outside the timer. The printed columns are:
@@ -597,7 +599,7 @@ On decode, both sides produce the layout in `$shape`. Rust applies the dataset's
        --output-dir encoded --format j2k_lossless
    target/release/radicom-codec-benchmarks.exe frame `
        encoded/mono8-tiny_j2k_lossless.dcm 0 rust.j2k
-   .interop/benchmarks-native/radicom-native-bench.exe `
+   $nativeExe `
        raw.bin native.j2k 90 encode 1 @shape
    ```
 
@@ -620,14 +622,14 @@ On decode, both sides produce the layout in `$shape`. Rust applies the dataset's
    target/release/radicom-codec-benchmarks.exe pack-stream `
        encoded/mono8-tiny_j2k_lossless.dcm 1.2.840.10008.1.2.4.90 rust.j2k rust.dcm
    target/release/radicom-codec-benchmarks.exe frame-run rust.dcm 0 j2k_lossless decode 1 rust-dec-rust.bin
-   .interop/benchmarks-native/radicom-native-bench.exe `
+   $nativeExe `
        $comparable native-dec-rust.bin 90 decode 1 @shape
 
    # Native stream: both decoders
    target/release/radicom-codec-benchmarks.exe pack-stream `
        encoded/mono8-tiny_j2k_lossless.dcm 1.2.840.10008.1.2.4.90 native.j2k native.dcm
    target/release/radicom-codec-benchmarks.exe frame-run native.dcm 0 j2k_lossless decode 1 rust-dec-native.bin
-   .interop/benchmarks-native/radicom-native-bench.exe `
+   $nativeExe `
        native.j2k native-dec-native.bin 90 decode 1 @shape
    ```
 
@@ -646,7 +648,7 @@ For every `(case, frame, syntax, operation, stream)`:
    ```powershell
    $env:RADICOM_J2K_SIMD = '0'
    target/release/radicom-codec-benchmarks.exe compare benchmarks/fixtures `
-       .interop/benchmarks-native/radicom-native-bench.exe 10 j2k_lossless
+       $nativeExe 10 j2k_lossless
    ```
 
 4. Repeat cases above the limit in three additional rounds with a larger operation count, for example 300 operations for frames under 32 KiB, and record each case as pass, fail or inconclusive with all valid rounds.

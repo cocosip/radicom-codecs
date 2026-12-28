@@ -91,8 +91,9 @@ fo-dicom.Codecs `Tests/Acceptance`, and the local extension corpus.
 
 ```powershell
 $roots = @("radicom=$radicomFixtures", "fo-dicom=$foDicomFixtures", "fo-codecs=$foCodecFixtures", "extension=$extensionFixtures")
-target/release/radicom-codec-benchmarks.exe extract benchmarks/selection.json .interop/rebuilt-fixtures @roots
-benchmarks/reference/generate.ps1 -Fixtures .interop/rebuilt-fixtures -Output .interop/rebuilt-fixtures
+$rebuilt = Join-Path ([IO.Path]::GetTempPath()) 'radicom-rebuilt-fixtures'
+target/release/radicom-codec-benchmarks.exe extract benchmarks/selection.json $rebuilt @roots
+benchmarks/reference/generate.ps1 -Fixtures $rebuilt -Output $rebuilt
 ```
 
 Extraction creates fresh DICOM datasets from an Image Pixel Module allowlist.
@@ -109,5 +110,4 @@ three HTJ2K reference files. The Process 14 JPEG fixture uses the cropped RGB
 file. The original `GH184.dcm` carries a nonzero byte after JPEG EOI.
 Extraction replaces it with standard DICOM zero padding.
 
-Compiler outputs, temporary frames, and comparisons live below the ignored
-`target/` and `.interop/` directories.
+Compiler outputs, temporary frames, and comparisons are not tracked.

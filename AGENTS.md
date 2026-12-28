@@ -9,7 +9,7 @@ facade and registry live in `crates/radicom-codecs`; codec families are split in
 `radicom-compress` CLI. Unit tests sit beside implementation code, integration
 tests are under each crate's `tests/` directory, examples are under `examples/`,
 and design/development notes are in `docs/`. Keep native interop harnesses and
-generated results in the ignored `.interop/` directory.
+generated results in an ignored local directory.
 
 ## Build, Test, and Development Commands
 
@@ -50,8 +50,8 @@ at DICOM input boundaries; do not add native codec dependencies or FFI.
 Add focused unit tests for codec algorithms and malformed-input paths, plus
 facade/transcoder integration coverage when registration or public behavior
 changes. Name tests after the behavior they prove. Run the workspace test command
-above; run `.interop` scripts separately when changing wire compatibility because
-they depend on external reference implementations.
+above; run the standalone interoperability checks separately when changing wire
+compatibility because they depend on external reference implementations.
 
 ## Commits & Pull Requests
 

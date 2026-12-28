@@ -46,7 +46,8 @@ JPEG 2000 `.90` and `.91`, and at most 1.05 for every other syntax.
 ## Method
 
 - Full matrix: three process rounds of
-  `compare benchmarks/fixtures .interop/benchmarks-native/radicom-native-bench.exe 10 all`.
+  `compare benchmarks/fixtures $nativeExe 10 all`, where `$nativeExe` is the
+  locally built native reference executable.
   Each case's gate value is the median of its three per-round ratios.
 - JPEG-LS confirmation: three rounds of the same comparison with 300
   operations per case, for `.80` and `.81`.
@@ -141,16 +142,3 @@ numbers above are the three consecutive matrix/confirmation rounds from a quiet
 window. Absolute milliseconds also depend on CPU frequency and background
 load; compare ratios and repeated runs rather than treating one machine's
 milliseconds as a constant.
-
-## Evidence
-
-- `.interop/validation-20261228-final/round-*.tsv`: full three-round matrix.
-- `.interop/validation-20261228-final/full-jpegls_*.tsv`: JPEG-LS 300-op
-  confirmation.
-- `.interop/validation-20261228-final/rle-roundtrip.txt`,
-  `run-all.txt`, `ab-*.tsv`: round-trip and baseline-control logs.
-- `.interop/validation-20261228-final/report.md`: complete local validation
-  report.
-- `.interop/validation-20261228-recheck/`: post-commit byte-identity recheck.
-- `.interop/bench-results/compression-current-*.txt`: synthetic `radicom-bench`
-  runs reported in [compression-benchmark.md](compression-benchmark.md).
